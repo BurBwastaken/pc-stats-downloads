@@ -37,7 +37,19 @@ static class Program
         };
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Run();
+        AppDomain.CurrentDomain.UnhandledException += (s, e) => Fail(e.ExceptionObject as Exception);
+        try { Run(); }
+        catch (Exception ex) { Fail(ex); }
+    }
+
+    // Without this, Windows closes a broken app without saying anything.
+    static void Fail(Exception ex)
+    {
+        try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PCStats-log.txt"), DateTime.Now + " [stopped] " + ex + Environment.NewLine); }
+        catch (Exception) { }
+        MessageBox.Show("PC Stats ran into a problem and has to close.\n\n" + (ex == null ? "" : ex.GetBaseException().Message) +
+            "\n\nYou can get the latest version from github.com/BurBwastaken/pc-stats-downloads", "PC Stats", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        Environment.Exit(1);
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
@@ -263,6 +275,7 @@ class Dashboard : Panel
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        if (ClientSize.Width < 200) return; // minimised
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
@@ -400,7 +413,7 @@ class MainForm : Form
     readonly Dashboard view;
     readonly Label status = new Label();
     readonly Pill enable, update;
-    const int Version = 2;
+    const int Version = 3;
     const string DownloadSite = "https://raw.githubusercontent.com/BurBwastaken/pc-stats-downloads/main/";
     readonly Timer timer = new Timer { Interval = 100 };
     readonly Queue<string> waiting = new Queue<string>(new[] { "Cpu", "Memory", "Gpu", "Motherboard", "Controller", "Storage" });
