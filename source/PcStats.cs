@@ -82,6 +82,35 @@ class Reading
     public HardwareType Type;
     public SensorType Sensor;
     public float Value;
+
+    public static string Format(SensorType sensor, float value)
+    {
+        switch (sensor)
+        {
+            case SensorType.Temperature: return value.ToString("0") + " \u00b0C";
+            case SensorType.Load: return value.ToString("0") + " %";
+            case SensorType.Fan: return value.ToString("0") + " RPM";
+            case SensorType.Clock: return value.ToString("0") + " MHz";
+            case SensorType.Power: return value.ToString("0.0") + " W";
+            case SensorType.Data: return value.ToString("0.0") + " GB";
+            default: return null;
+        }
+    }
+
+    public string Label
+    {
+        get
+        {
+            var kind = Sensor.ToString().ToLower();
+            return Sensor == SensorType.Temperature || Sensor == SensorType.Load || Sensor == SensorType.Data || Name.ToLower().Contains(kind) ? Name : Name + " " + kind;
+        }
+    }
+}
+
+struct Sample
+{
+    public DateTime At;
+    public float Value;
 }
 
 class Dashboard : Panel
@@ -94,7 +123,8 @@ class Dashboard : Panel
     readonly Font title = new Font("Segoe UI", 17f, FontStyle.Bold), big = new Font("Segoe UI", 18f, FontStyle.Bold),
         bold = new Font("Segoe UI", 11f, FontStyle.Bold), normal = new Font("Segoe UI", 9.5f), tiny = new Font("Segoe UI", 8f, FontStyle.Bold);
     readonly HashSet<string> open = new HashSet<string>();
-    readonly List<KeyValuePair<Rectangle, string>> links = new List<KeyValuePair<Rectangle, string>>();
+    class Link { public RectangleF Box; public string Name; public Action Click; }
+    readonly List<Link> links = new List<Link>();
     readonly List<float>[] history = Enumerable.Range(0, 4).Select(i => new List<float>()).ToArray();
     readonly Image logo;
     List<Reading> data = new List<Reading>();
@@ -112,7 +142,90 @@ class Dashboard : Panel
     double paintTime = 5;
     float scroll;
     bool snap = true;
-    string hovered;
+    string hovered, hot;
+    float speed;
+    Point mouse;
+
+    // The page for one reading, opened by clicking it.
+    readonly Dictionary<string, List<Sample>> past = new Dictionary<string, List<Sample>>();
+    readonly Timer appTimer = new Timer { Interval = 1000 };
+    string detail, detailTitle, appKind, appProblem;
+    int homeOffset, minutes = 1;
+    List<AppUse> apps;
+    bool reading;
+
+    static string AppKind(HardwareType type)
+    {
+        return type == HardwareType.Cpu ? "cpu" : type == HardwareType.Memory ? "memory" : type.ToString().StartsWith("Gpu") ? "gpu" : null;
+    }
+
+    void Open(Reading r, string name)
+    {
+        if (detail == null) homeOffset = offset;
+        detail = r.Key;
+        detailTitle = name;
+        var kind = AppKind(r.Type);
+        if (kind != appKind)
+        {
+            apps = null;
+            appProblem = null;
+        }
+        appKind = kind;
+        TurnPage(0);
+        appTimer.Stop();
+        if (kind == null) return;
+        appTimer.Interval = 1000;
+        appTimer.Start();
+        ReadApps();
+    }
+
+    void GoBack()
+    {
+        if (detail == null) return;
+        detail = appKind = null;
+        apps = null;
+        appTimer.Stop();
+        TurnPage(homeOffset);
+    }
+
+    void TurnPage(int place)
+    {
+        offset = place;
+        scroll = place;
+        speed = 0;
+        snap = true;
+        hot = hovered = null;
+        Kick("page");
+        Invalidate();
+    }
+
+    async void ReadApps()
+    {
+        var form = FindForm();
+        if (reading || form != null && form.WindowState == FormWindowState.Minimized) return;
+        reading = true;
+        var kind = appKind;
+        try
+        {
+            var list = await Task.Run(() => Apps.Read(kind));
+            if (kind != appKind || IsDisposed) return;
+            if (list == null) return;
+            apps = list;
+            appProblem = null;
+            appTimer.Interval = 2000;
+        }
+        catch (Exception ex)
+        {
+            Program.Log("apps", ex);
+            if (kind == appKind) appProblem = kind == "gpu" ? "Couldn't read which apps are using graphics." : "Couldn't read the list of apps.";
+            appTimer.Stop();
+        }
+        finally
+        {
+            reading = false;
+            if (!IsDisposed) Invalidate();
+        }
+    }
 
     // Returns the current value of a named number and keeps it moving towards the goal.
     float Glide(string name, float goal, float start, float seconds, float close)
@@ -153,15 +266,26 @@ class Dashboard : Panel
             if (Math.Abs(m.Goal - m.Now) <= m.Close) m.Now = m.Goal;
             else moving = true;
         }
-        if (scroll != offset)
+        if (speed != 0)
+        {
+            // Coasts after the wheel stops, slowing down a little more each frame.
+            float keep = (float)Math.Exp(-passed / Coast);
+            scroll += speed * Coast * (1 - keep);
+            speed *= keep;
+            if (scroll <= 0 || scroll >= MaxOffset || Math.Abs(speed) < 12) speed = 0;
+            scroll = Math.Max(0, Math.Min(MaxOffset, scroll));
+            offset = (int)Math.Round(scroll);
+            moving = true;
+        }
+        else if (scroll != offset)
         {
             scroll += (offset - scroll) * (1 - (float)Math.Exp(-passed / 0.07f));
             if (Math.Abs(offset - scroll) < 0.5f) scroll = offset;
             else moving = true;
         }
         if (!moving) frames.Stop();
-        // Never spends more than about a quarter of one core on drawing.
-        frames.Interval = Math.Max(15, Math.Min(100, (int)(paintTime * 4)));
+        // Never spends more than about a quarter of one core on drawing, except while scrolling.
+        frames.Interval = Math.Max(15, Math.Min(100, (int)(paintTime * (scroll != offset || speed != 0 ? 1.3 : 4))));
         Invalidate();
     }
 
@@ -169,13 +293,18 @@ class Dashboard : Panel
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) frames.Dispose();
+        if (disposing)
+        {
+            frames.Dispose();
+            appTimer.Dispose();
+        }
         base.Dispose(disposing);
     }
 
     public Dashboard(Icon icon)
     {
         frames.Tick += (s, e) => NextFrame();
+        appTimer.Tick += (s, e) => ReadApps();
         SetStyle(ControlStyles.Selectable, true);
         DoubleBuffered = true;
         ResizeRedraw = true;
@@ -195,6 +324,13 @@ class Dashboard : Panel
         if ((DateTime.Now - lastPoint).TotalMilliseconds > 900)
         {
             lastPoint = DateTime.Now;
+            foreach (var r in data)
+            {
+                List<Sample> points;
+                if (!past.TryGetValue(r.Key, out points)) past[r.Key] = points = new List<Sample>();
+                points.Add(new Sample { At = lastPoint, Value = r.Value });
+                if (points.Count > 960) points.RemoveRange(0, 60);
+            }
             for (int i = 0; i < 4; i++)
             {
                 if (dials[i] == null) continue;
@@ -225,6 +361,7 @@ class Dashboard : Panel
     void ScrollTo(int value)
     {
         value = Math.Max(0, Math.Min(MaxOffset, value));
+        speed = 0;
         if (value == offset) return;
         offset = value;
         if (grab >= 0) scroll = value;
@@ -234,9 +371,22 @@ class Dashboard : Panel
 
     bool OnBar(int x) { return MaxOffset > 0 && x >= ClientSize.Width - 16 * Dpi; }
 
-    protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); ScrollTo(offset - e.Delta * (int)(80 * Dpi) / 120); }
+    protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); Push(-e.Delta / 120f); }
+
+    const float Coast = 0.32f;
+
+    // Each step of the wheel adds speed, so quick flicks travel further and glide to a stop.
+    void Push(float steps)
+    {
+        if (MaxOffset == 0) return;
+        float limit = 9000 * Dpi, boost = 1 + 0.8f * Math.Min(1, Math.Abs(speed) / (2500 * Dpi));
+        if (speed * steps < 0) speed = 0;
+        speed = Math.Max(-limit, Math.Min(limit, speed + steps * boost * 85 * Dpi / Coast));
+        if (!frames.Enabled) { clock.Restart(); frames.Start(); }
+    }
+
     protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); grab = -1; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); overBar = false; hovered = null; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); overBar = false; hovered = hot = null; mouse = new Point(-1, -1); Invalidate(); }
     protected override bool IsInputKey(Keys key) { return key == Keys.Up || key == Keys.Down || base.IsInputKey(key); }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -251,6 +401,8 @@ class Dashboard : Panel
             case Keys.PageUp: ScrollTo(offset - page); break;
             case Keys.Home: ScrollTo(0); break;
             case Keys.End: ScrollTo(MaxOffset); break;
+            case Keys.Escape:
+            case Keys.Back: GoBack(); break;
         }
     }
 
@@ -258,6 +410,8 @@ class Dashboard : Panel
     {
         base.OnMouseDown(e);
         Focus();
+        speed = 0;
+        if (e.Button == MouseButtons.XButton1) GoBack();
         if (e.Button != MouseButtons.Left || !OnBar(e.X)) return;
         var thumb = Thumb();
         grab = e.Y >= thumb.Top && e.Y < thumb.Bottom ? e.Y - thumb.Top : thumb.Height / 2;
@@ -276,21 +430,26 @@ class Dashboard : Panel
         if (grab >= 0) { Drag(e.Y); return; }
         bool over = OnBar(e.X);
         var card = over ? null : cards.Where(c => c.Key.Contains(e.X, e.Y + scroll)).Select(c => c.Value).FirstOrDefault();
-        if (over != overBar || card != hovered) { overBar = over; hovered = card; Invalidate(); }
-        Cursor = !over && links.Any(l => l.Key.Contains(e.X, (int)(e.Y + scroll))) ? Cursors.Hand : Cursors.Default;
+        mouse = e.Location;
+        var link = over ? null : LinkAt(e.Location);
+        var name = link == null ? null : link.Name;
+        if (over != overBar || card != hovered || name != hot || detail != null) { overBar = over; hovered = card; hot = name; Invalidate(); }
+        Cursor = link != null ? Cursors.Hand : Cursors.Default;
     }
+
+    Link LinkAt(Point at) { return links.LastOrDefault(l => l.Box.Contains(at.X, at.Y + scroll)); }
 
     protected override void OnMouseClick(MouseEventArgs e)
     {
         base.OnMouseClick(e);
         if (e.Button != MouseButtons.Left || OnBar(e.X)) return;
-        foreach (var link in links.ToList())
-            if (link.Key.Contains(e.X, (int)(e.Y + scroll)))
-            {
-                if (!open.Remove(link.Value)) open.Add(link.Value);
-                Invalidate();
-            }
+        var link = LinkAt(e.Location);
+        if (link == null) return;
+        link.Click();
+        Invalidate();
     }
+
+    void AddLink(string name, RectangleF box, Action click) { links.Add(new Link { Name = name, Box = box, Click = click }); }
 
     static Color Blend(Color a, Color b, float part)
     {
@@ -411,8 +570,198 @@ class Dashboard : Panel
         g.TranslateTransform(0, -scroll);
         links.Clear();
         cards.Clear();
-        float slide = Glide("slide", 0, 0, 0.16f, 0.01f), pulse = Glide("pulse", 0, 0, 0.3f, 0.01f);
+        float slide = Glide("slide", 0, 0, 0.16f, 0.01f), turn = Glide("page", 0, 0, 0.07f, 0.01f);
+        // A newly opened page slides in from the side while it fades in.
+        if (turn > 0) g.TranslateTransform((detail == null ? -30 : 30) * s * turn, 0);
+        if (detail == null) PaintHome(g, s, slide);
+        else PaintDetail(g, s, slide);
+        if (offset > MaxOffset)
+        {
+            offset = MaxOffset;
+            if (snap) scroll = offset;
+            else if (!frames.Enabled) { clock.Restart(); frames.Start(); }
+            Invalidate();
+        }
+        g.ResetTransform();
+        Veil(g, 1 - turn, 0, 0, ClientSize.Width, ClientSize.Height);
+        var thumb = Thumb();
+        if (!thumb.IsEmpty) Round(g, Blend(Color.FromArgb(58, 66, 92), Color.FromArgb(104, 114, 146), Glide("scrollbar", overBar || grab >= 0 ? 1 : 0, 0, 0.08f, 0.02f)), thumb.X, thumb.Y, thumb.Width, thumb.Height, thumb.Width);
 
+        snap = false;
+        // The main page keeps its place while a reading is open.
+        if (detail == null) foreach (var gone in motions.Where(m => !m.Value.Seen).Select(m => m.Key).ToList()) motions.Remove(gone);
+        paintTime = paintTime * 0.8 + timer.Elapsed.TotalMilliseconds * 0.2;
+    }
+
+    // One line in a card: a name, a value and a bar.
+    void Line(Graphics g, string key, string label, string text, float value, Color color, float x, float y, float w, float s, float room)
+    {
+        Write(g, label, normal, hot == key ? Ink : Soft, new RectangleF(x - 2 * s, y, w - room * s, 22 * s), StringAlignment.Near);
+        Write(g, text, normal, Ink, new RectangleF(x + w - room * s, y, (room + 2) * s, 22 * s), StringAlignment.Far);
+        if (value < 0) return;
+        float part = Math.Max(0, Math.Min(value, 100)) / 100;
+        Round(g, Track, x, y + 23 * s, w, 4 * s, 2 * s);
+        if (part > 0.01f) Round(g, color, x, y + 23 * s, w * part, 4 * s, 2 * s);
+    }
+
+    void SensorLine(Graphics g, Reading r, float x, float y, float w, float s, bool clickable)
+    {
+        bool bar = r.Sensor == SensorType.Temperature || r.Sensor == SensorType.Load;
+        float value = bar ? Glide("bar " + r.Key, r.Value, 0, 0.18f, 0.2f) : -1;
+        Line(g, r.Key, r.Label, r.Now, value, r.Sensor == SensorType.Load ? Blue : Heat(value), x, y, w, s, 90);
+        if (clickable) AddLink(r.Key, new RectangleF(x - 8 * s, y - 2 * s, w + 16 * s, 31 * s), () => Open(r, r.Label));
+    }
+
+    bool Choice(Graphics g, string text, bool on, float right, float y, float s, Action click, out float w)
+    {
+        w = g.MeasureString(text, normal).Width + 20 * s;
+        float light = Glide("choice " + text, on ? 1 : hot == text ? 0.4f : 0, on ? 1 : 0, 0.08f, 0.02f);
+        Round(g, Blend(Card, Color.FromArgb(62, 74, 112), light), right - w, y, w, 28 * s, 14 * s);
+        Write(g, text, normal, Blend(Soft, Ink, light), new RectangleF(right - w, y, w, 28 * s), StringAlignment.Center);
+        AddLink(text, new RectangleF(right - w, y, w, 28 * s), click);
+        return on;
+    }
+
+    void PaintDetail(Graphics g, float s, float slide)
+    {
+        float pad = 20 * s, gap = 14 * s, width = ClientSize.Width - pad * 2, w;
+        var r = data.FirstOrDefault(d => d.Key == detail);
+        List<Sample> points;
+        if (!past.TryGetValue(detail, out points)) points = new List<Sample>();
+        var sensor = r == null ? SensorType.Load : r.Sensor;
+        var color = sensor == SensorType.Temperature ? Heat(r.Value) : r != null && r.Type == HardwareType.Memory ? Violet : sensor == SensorType.Load ? Blue : Teal;
+
+        Choice(g, "\u2039  Back", false, pad + g.MeasureString("\u2039  Back", normal).Width + 20 * s, 16 * s, s, GoBack, out w);
+        float left = pad + w + 12 * s, right = pad + width;
+        foreach (int m in new[] { 15, 5, 1 })
+        {
+            int choice = m;
+            Choice(g, m + " min", minutes == m, right, 16 * s, s, () => minutes = choice, out w);
+            right -= w + 6 * s;
+        }
+        Write(g, detailTitle, title, Ink, new RectangleF(left, 8 * s, right - left, 44 * s), StringAlignment.Near);
+
+        // The big graph.
+        float y = 62 * s, h = 300 * s;
+        Tile(g, "graph", pad, y, width, h, 16 * s);
+        Write(g, r == null ? "" : r.Hardware, normal, Soft, new RectangleF(pad + 18 * s, y + 12 * s, width - 36 * s, 22 * s), StringAlignment.Near);
+        float span = Glide("span", minutes * 60, minutes * 60, 0.12f, 0.3f);
+        var end = points.Count == 0 ? DateTime.Now : points[points.Count - 1].At;
+        if (points.Count > 1) end = end.AddSeconds(-slide * Math.Min(2, (end - points[points.Count - 2].At).TotalSeconds));
+        var view = points.Where(p => (end - p.At).TotalSeconds <= minutes * 60).ToList();
+        float high = view.Count == 0 ? 0 : view.Max(p => p.Value), low = view.Count == 0 ? 0 : view.Min(p => p.Value);
+        bool percent = sensor == SensorType.Load || sensor == SensorType.Temperature;
+        float ceiling = Glide("ceiling " + detail, percent && high <= 100 ? 100 : Nice(high), percent && high <= 100 ? 100 : Nice(high), 0.15f, 0.01f);
+        var plot = new RectangleF(pad + 74 * s, y + 46 * s, width - 94 * s, h - 82 * s);
+        using (var pen = new Pen(Color.FromArgb(34, 40, 58)))
+            for (int i = 0; i <= 4; i++)
+            {
+                float gy = plot.Bottom - plot.Height * i / 4;
+                g.DrawLine(pen, plot.Left, gy, plot.Right, gy);
+                Write(g, Reading.Format(sensor, ceiling * i / 4), normal, Soft, new RectangleF(pad, gy - 11 * s, 68 * s, 22 * s), StringAlignment.Far);
+            }
+        Write(g, minutes == 1 ? "1 minute ago" : minutes + " minutes ago", normal, Soft, new RectangleF(plot.Left - 4 * s, plot.Bottom + 6 * s, 160 * s, 22 * s), StringAlignment.Near);
+        Write(g, "Now", normal, Soft, new RectangleF(plot.Right - 96 * s, plot.Bottom + 6 * s, 100 * s, 22 * s), StringAlignment.Far);
+        Func<Sample, PointF> place = p => new PointF(plot.Right - (float)(end - p.At).TotalSeconds / span * plot.Width, plot.Bottom - Math.Max(0, Math.Min(1.02f, p.Value / ceiling)) * plot.Height);
+        var seen = points.Where(p => (end - p.At).TotalSeconds <= span + 10).ToList();
+        if (seen.Count > 1)
+        {
+            var line = seen.Select(place).ToArray();
+            var area = new[] { new PointF(line[0].X, plot.Bottom) }.Concat(line).Concat(new[] { new PointF(line[line.Length - 1].X, plot.Bottom) }).ToArray();
+            var clip = g.Save();
+            g.SetClip(new RectangleF(plot.X, plot.Y - 4 * s, plot.Width + 2 * s, plot.Height + 4 * s), CombineMode.Intersect);
+            using (var fill = new LinearGradientBrush(new RectangleF(plot.X, plot.Y - 5 * s, plot.Width, plot.Height + 10 * s), Color.FromArgb(90, color), Color.FromArgb(4, color), 90f)) g.FillPolygon(fill, area);
+            using (var pen = new Pen(color, 2 * s) { LineJoin = LineJoin.Round }) g.DrawLines(pen, line);
+            g.Restore(clip);
+
+            // Shows the exact value under the mouse.
+            var at = new PointF(mouse.X, mouse.Y + scroll);
+            if (plot.Contains(at))
+            {
+                var near = seen.OrderBy(p => Math.Abs(place(p).X - at.X)).First();
+                var dot = place(near);
+                if (dot.X >= plot.Left - 1)
+                {
+                    using (var pen = new Pen(Color.FromArgb(120, Soft)) { DashStyle = DashStyle.Dash }) g.DrawLine(pen, dot.X, plot.Top, dot.X, plot.Bottom);
+                    using (var brush = new SolidBrush(Ink)) g.FillEllipse(brush, dot.X - 4 * s, dot.Y - 4 * s, 8 * s, 8 * s);
+                    int ago = (int)Math.Round((points[points.Count - 1].At - near.At).TotalSeconds);
+                    string note = Reading.Format(sensor, near.Value) + "   " + (ago < 1 ? "now" : ago < 60 ? ago + " s ago" : ago / 60 + " min " + ago % 60 + " s ago");
+                    float nw = g.MeasureString(note, normal).Width + 20 * s, nx = Math.Max(plot.Left, Math.Min(plot.Right - nw, dot.X - nw / 2)), ny = dot.Y - 40 * s < plot.Top ? dot.Y + 14 * s : dot.Y - 40 * s;
+                    Round(g, Color.FromArgb(52, 60, 86), nx, ny, nw, 28 * s, 8 * s);
+                    Write(g, note, normal, Ink, new RectangleF(nx, ny, nw, 28 * s), StringAlignment.Center);
+                }
+            }
+        }
+        else Write(g, "Collecting readings...", normal, Soft, plot, StringAlignment.Center);
+        y += h + gap;
+
+        // Now, lowest, average and highest in the time shown.
+        var facts = new[] {
+            Tuple.Create("Now", r == null ? "--" : r.Now),
+            Tuple.Create("Lowest", view.Count == 0 ? "--" : Reading.Format(sensor, low)),
+            Tuple.Create("Average", view.Count == 0 ? "--" : Reading.Format(sensor, view.Average(p => p.Value))),
+            Tuple.Create("Highest", view.Count == 0 ? "--" : Reading.Format(sensor, high)) };
+        int across = width > 560 * s ? 4 : 2;
+        float fw = (width - gap * (across - 1)) / across, fh = 76 * s;
+        for (int i = 0; i < 4; i++)
+        {
+            float x = pad + i % across * (fw + gap), top = y + i / across * (fh + gap);
+            Tile(g, facts[i].Item1, x, top, fw, fh, 16 * s);
+            Write(g, facts[i].Item1, normal, Soft, new RectangleF(x + 16 * s, top + 10 * s, fw - 32 * s, 22 * s), StringAlignment.Near);
+            Write(g, facts[i].Item2, big, i == 0 ? color : Ink, new RectangleF(x + 14 * s, top + 32 * s, fw - 24 * s, 34 * s), StringAlignment.Near);
+        }
+        y += (fh + gap) * (4 / across);
+
+        var others = r == null ? new List<Reading>() : data.Where(d => d.Hardware == r.Hardware && d.Key != r.Key).OrderBy(d => d.Sensor == SensorType.Temperature ? 0 : d.Sensor == SensorType.Load ? 1 : 2).ToList();
+        bool two = appKind != null && others.Count > 0 && width > 620 * s;
+        float cw = two ? (width - gap) / 2 : width, row = 32 * s, leftEnd = y, rightEnd = y;
+        if (appKind != null)
+        {
+            int count = apps == null || apps.Count == 0 ? 1 : apps.Count;
+            float ah = Place("apps height", 62 * s + count * row);
+            Tile(g, "apps", pad, y, cw, ah, 16 * s);
+            float inner = pad + 18 * s, iw = cw - 36 * s;
+            Write(g, appKind == "cpu" ? "Apps using the most processor" : appKind == "gpu" ? "Apps using the most graphics" : "Apps using the most memory", bold, Ink, new RectangleF(inner - 2 * s, y + 12 * s, iw, 28 * s), StringAlignment.Near);
+            var clip = g.Save();
+            g.SetClip(new RectangleF(pad, y, cw, ah - 4 * s), CombineMode.Intersect);
+            if (apps == null || apps.Count == 0)
+                Write(g, appProblem ?? (apps == null ? "Measuring..." : "Nothing is using much right now."), normal, Soft, new RectangleF(inner - 2 * s, y + 48 * s, iw, 22 * s), StringAlignment.Near);
+            else
+                for (int i = 0; i < apps.Count; i++)
+                {
+                    var app = apps[i];
+                    // Bars are relative to the top app. Rows glide when the order changes.
+                    float bar = Glide("app " + appKind + app.Name, 100 * app.Value / Math.Max(apps[0].Value, 0.01f), 0, 0.18f, 0.2f);
+                    float ay = y + Glide("place " + appKind + app.Name, 48 * s + i * row, 48 * s + i * row, 0.12f, 0.5f);
+                    Line(g, "app", app.Name, app.Text, bar, appKind == "memory" ? Violet : appKind == "gpu" ? Teal : Blue, inner, ay, iw, s, 80);
+                }
+            g.Restore(clip);
+            leftEnd = y + ah + gap;
+        }
+        if (others.Count > 0)
+        {
+            float x = two ? pad + cw + gap : pad, top = two ? y : leftEnd, oh = 62 * s + others.Count * row, inner = x + 18 * s, iw = cw - 36 * s;
+            Tile(g, "others", x, top, cw, oh, 16 * s);
+            Write(g, "More from " + r.Hardware, bold, Ink, new RectangleF(inner - 2 * s, top + 12 * s, iw, 28 * s), StringAlignment.Near);
+            for (int i = 0; i < others.Count; i++) SensorLine(g, others[i], inner, top + 48 * s + i * row, iw, s, true);
+            rightEnd = top + oh + gap;
+        }
+        contentHeight = (int)(Math.Max(leftEnd, rightEnd) + pad - gap);
+    }
+
+    // The next round number above the highest value, for the top of the graph.
+    static float Nice(float high)
+    {
+        if (high <= 0) return 1;
+        double size = Math.Pow(10, Math.Floor(Math.Log10(high)));
+        foreach (var step in new[] { 1, 2, 4, 6, 8, 10 })
+            if (high * 1.05 <= step * size) return (float)(step * size);
+        return (float)(20 * size);
+    }
+
+    void PaintHome(Graphics g, float s, float slide)
+    {
+        float pulse = Glide("pulse", 0, 0, 0.3f, 0.01f);
         float pad = 20 * s, gap = 14 * s, width = ClientSize.Width - pad * 2, left = pad;
         if (logo != null)
         {
@@ -457,6 +806,17 @@ class Dashboard : Panel
             Write(g, r == null ? "--" : value.ToString("0") + (i < 2 ? " \u00b0C" : " %"), big, r == null ? Soft : Ink, new RectangleF(x, cy, dw, size), StringAlignment.Center);
             Write(g, names[i], normal, Soft, new RectangleF(x, top + 126 * s, dw, 24 * s), StringAlignment.Center);
             Trend(g, history[i], slide, color, x + 14 * s, top + dh - 46 * s, dw - 28 * s, 36 * s, s);
+            if (r != null)
+            {
+                var name = names[i];
+                AddLink(name, new RectangleF(x, top, dw, dh), () => Open(r, name));
+                float chevron = Glide("chevron " + name, hot == name ? 1 : 0, 0, 0.08f, 0.02f);
+                using (var pen = new Pen(Blend(Color.FromArgb(70, 79, 108), Ink, chevron), 1.8f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                {
+                    float px = x + dw - 18 * s + 2 * s * chevron, py = top + 20 * s;
+                    g.DrawLines(pen, new[] { new PointF(px - 4 * s, py - 5 * s), new PointF(px + 1 * s, py), new PointF(px - 4 * s, py + 5 * s) });
+                }
+            }
             Veil(g, arrived, x, top, dw, dh);
         }
         y += (dh + gap) * (4 / across);
@@ -486,15 +846,7 @@ class Dashboard : Panel
             foreach (var r in all)
             {
                 if (ry >= top + h - foot - 7 * s) break;
-                string label = r.Name + (r.Sensor == SensorType.Temperature || r.Sensor == SensorType.Load || r.Sensor == SensorType.Data || r.Name.ToLower().Contains(r.Sensor.ToString().ToLower()) ? "" : " " + r.Sensor.ToString().ToLower());
-                Write(g, label, normal, Soft, new RectangleF(inner - 2 * s, ry, iw - 90 * s, 22 * s), StringAlignment.Near);
-                Write(g, r.Now, normal, Ink, new RectangleF(inner + iw - 90 * s, ry, 92 * s, 22 * s), StringAlignment.Far);
-                if (r.Sensor == SensorType.Temperature || r.Sensor == SensorType.Load)
-                {
-                    float value = Glide("bar " + r.Key, r.Value, 0, 0.18f, 0.2f), part = Math.Max(0, Math.Min(value, 100)) / 100;
-                    Round(g, Track, inner, ry + 23 * s, iw, 4 * s, 2 * s);
-                    if (part > 0.01f) Round(g, r.Sensor == SensorType.Load ? Blue : Heat(value), inner, ry + 23 * s, iw * part, 4 * s, 2 * s);
-                }
+                SensorLine(g, r, inner, ry, iw, s, ry + 28 * s < top + h - foot);
                 ry += row;
             }
             g.Restore(clip);
@@ -502,26 +854,13 @@ class Dashboard : Panel
             {
                 var box = new RectangleF(inner - 2 * s, top + h - foot, iw, 24 * s);
                 Write(g, expanded ? "Show less" : "Show " + (all.Count - 6) + " more", normal, Blue, box, StringAlignment.Near);
-                links.Add(new KeyValuePair<Rectangle, string>(Rectangle.Round(box), group.Key));
+                var key = group.Key;
+                AddLink("more " + key, box, () => { if (!open.Remove(key)) open.Add(key); });
             }
             Veil(g, arrived, x, top, cw, h);
         }
 
         contentHeight = (int)(bottoms.Max() + pad - gap);
-        if (offset > MaxOffset)
-        {
-            offset = MaxOffset;
-            if (snap) scroll = offset;
-            else if (!frames.Enabled) { clock.Restart(); frames.Start(); }
-            Invalidate();
-        }
-        g.ResetTransform();
-        var thumb = Thumb();
-        if (!thumb.IsEmpty) Round(g, Blend(Color.FromArgb(58, 66, 92), Color.FromArgb(104, 114, 146), Glide("scrollbar", overBar || grab >= 0 ? 1 : 0, 0, 0.08f, 0.02f)), thumb.X, thumb.Y, thumb.Width, thumb.Height, thumb.Width);
-
-        snap = false;
-        foreach (var gone in motions.Where(m => !m.Value.Seen).Select(m => m.Key).ToList()) motions.Remove(gone);
-        paintTime = paintTime * 0.8 + timer.Elapsed.TotalMilliseconds * 0.2;
     }
 }
 
@@ -592,7 +931,7 @@ class MainForm : Form
     readonly Dashboard view;
     readonly Label status = new Label();
     readonly Pill enable, update;
-    const int Version = 5;
+    const int Version = 6;
     const string DownloadSite = "https://raw.githubusercontent.com/BurBwastaken/pc-stats-downloads/main/";
     readonly Timer timer = new Timer { Interval = 100 };
     readonly Queue<string> waiting = new Queue<string>(new[] { "Cpu", "Memory", "Gpu", "Motherboard", "Controller", "Storage" });
@@ -809,23 +1148,13 @@ class MainForm : Form
         foreach (var s in hardware.Sensors)
         {
             if (!s.Value.HasValue || float.IsNaN(s.Value.Value) || float.IsInfinity(s.Value.Value)) continue;
-            string unit;
-            switch (s.SensorType)
-            {
-                case SensorType.Temperature: unit = "{0:0} \u00b0C"; break;
-                case SensorType.Load: unit = "{0:0} %"; break;
-                case SensorType.Fan: unit = "{0:0} RPM"; break;
-                case SensorType.Clock: unit = "{0:0} MHz"; break;
-                case SensorType.Power: unit = "{0:0.0} W"; break;
-                case SensorType.Data: unit = "{0:0.0} GB"; break;
-                default: continue;
-            }
+            if (Reading.Format(s.SensorType, 0) == null) continue;
             list.Add(new Reading
             {
                 Key = s.Identifier.ToString(), Hardware = hardware.Name, Type = hardware.HardwareType,
                 Sensor = s.SensorType, Name = s.Name, Value = s.Value.Value,
-                Now = string.Format(unit, s.Value.Value),
-                Max = s.Max.HasValue ? string.Format(unit, s.Max.Value) : ""
+                Now = Reading.Format(s.SensorType, s.Value.Value),
+                Max = s.Max.HasValue ? Reading.Format(s.SensorType, s.Max.Value) : ""
             });
         }
         foreach (var sub in hardware.SubHardware) Collect(sub, list);
