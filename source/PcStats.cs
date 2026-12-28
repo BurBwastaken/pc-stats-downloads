@@ -37,16 +37,36 @@ static class Program
         };
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        AppDomain.CurrentDomain.UnhandledException += (s, e) => Fail(e.ExceptionObject as Exception);
+        int main = System.Threading.Thread.CurrentThread.ManagedThreadId;
+        AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+        {
+            var ex = e.ExceptionObject as Exception;
+            if (System.Threading.Thread.CurrentThread.ManagedThreadId == main) Fail(ex);
+            // A sensor library failed in the background. Windows closes the app once this returns, so
+            // that one thread is put to sleep instead, and everything else keeps running.
+            Log("background", ex);
+            System.Threading.Thread.CurrentThread.IsBackground = true;
+            System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);
+        };
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (s, e) => Log("window", e.Exception);
         try { Run(); }
         catch (Exception ex) { Fail(ex); }
+    }
+
+    static int logged;
+
+    public static void Log(string where, Exception ex)
+    {
+        if (System.Threading.Interlocked.Increment(ref logged) > 200) return; // keeps the file small if something repeats
+        try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PCStats-log.txt"), DateTime.Now + " [" + where + "] " + ex + Environment.NewLine); }
+        catch (Exception) { }
     }
 
     // Without this, Windows closes a broken app without saying anything.
     static void Fail(Exception ex)
     {
-        try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PCStats-log.txt"), DateTime.Now + " [stopped] " + ex + Environment.NewLine); }
-        catch (Exception) { }
+        Log("stopped", ex);
         MessageBox.Show("PC Stats ran into a problem and has to close.\n\n" + (ex == null ? "" : ex.GetBaseException().Message) +
             "\n\nYou can get the latest version from github.com/BurBwastaken/pc-stats-downloads", "PC Stats", MessageBoxButtons.OK, MessageBoxIcon.Error);
         Environment.Exit(1);
@@ -413,7 +433,7 @@ class MainForm : Form
     readonly Dashboard view;
     readonly Label status = new Label();
     readonly Pill enable, update;
-    const int Version = 3;
+    const int Version = 4;
     const string DownloadSite = "https://raw.githubusercontent.com/BurBwastaken/pc-stats-downloads/main/";
     readonly Timer timer = new Timer { Interval = 100 };
     readonly Queue<string> waiting = new Queue<string>(new[] { "Cpu", "Memory", "Gpu", "Motherboard", "Controller", "Storage" });
@@ -485,7 +505,7 @@ class MainForm : Form
             DwmSetWindowAttribute(Handle, 36, ref ink, 4);
             DwmSetWindowAttribute(Handle, 34, ref edge, 4);
         }
-        catch (Exception ex) { Log("title bar", ex); }
+        catch (Exception ex) { Program.Log("title bar", ex); }
     }
 
     async void CheckForUpdate()
@@ -504,7 +524,7 @@ class MainForm : Form
                 update.Visible = true;
             }
         }
-        catch (Exception ex) { Log("update check", ex); }
+        catch (Exception ex) { Program.Log("update check", ex); }
     }
 
     async void DoUpdate(object sender, EventArgs e)
@@ -528,7 +548,7 @@ class MainForm : Form
         }
         catch (Exception ex)
         {
-            Log("update", ex);
+            Program.Log("update", ex);
             update.Enabled = true;
             update.Text = "The update didn't work. Click to try again.";
         }
@@ -582,15 +602,9 @@ class MainForm : Form
         }
         catch (Exception ex)
         {
-            Log("start", ex);
+            Program.Log("start", ex);
             if (!IsDisposed) status.Text = "Problem (details in PCStats-log.txt): " + ex.GetBaseException().Message;
         }
-    }
-
-    static void Log(string where, Exception ex)
-    {
-        try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PCStats-log.txt"), DateTime.Now + " [" + where + "] " + ex + Environment.NewLine); }
-        catch (Exception) { }
     }
 
     // Adds one kind of hardware per pass, so the fast ones show first and a failure only loses its own part.
@@ -606,7 +620,7 @@ class MainForm : Form
         {
             var part = waiting.Dequeue();
             try { typeof(Computer).GetProperty("Is" + part + "Enabled").SetValue(computer, true, null); }
-            catch (Exception ex) { Log(part, ex); problems.Add(part + ": " + ex.GetBaseException().Message); }
+            catch (Exception ex) { Program.Log(part, ex); problems.Add(part + ": " + ex.GetBaseException().Message); }
         }
         bool slowTurn = ticks++ % 10 == 0;
         var list = new List<Reading>();
@@ -621,7 +635,7 @@ class MainForm : Form
                 catch (Exception ex)
                 {
                     var note = hardware.Name + ": " + ex.GetBaseException().Message;
-                    if (!problems.Contains(note)) { problems.Add(note); Log(hardware.Name, ex); }
+                    if (!problems.Contains(note)) { problems.Add(note); Program.Log(hardware.Name, ex); }
                 }
                 cache[hardware] = found;
             }
