@@ -107,10 +107,13 @@ class Reading
     }
 }
 
+// Kept small, because there are hundreds of these for every sensor.
 struct Sample
 {
-    public DateTime At;
+    static readonly DateTime start = DateTime.Now;
+    int time;
     public float Value;
+    public DateTime At { get { return start.AddMilliseconds(time); } set { time = (int)(value - start).TotalMilliseconds; } }
 }
 
 class Dashboard : Panel
@@ -134,14 +137,17 @@ class Dashboard : Panel
     bool overBar;
 
     // One moving number: it glides from where it is to where it should be.
-    class Motion { public float Now, Goal, Speed, Close; public bool Seen; }
+    class Motion { public float Now, Goal, Speed, Close; public bool Small; }
     readonly Dictionary<string, Motion> motions = new Dictionary<string, Motion>();
     readonly Timer frames = new Timer { Interval = 15 };
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly List<KeyValuePair<RectangleF, string>> cards = new List<KeyValuePair<RectangleF, string>>();
     double paintTime = 5;
     float scroll;
-    bool snap = true;
+    bool snap = true, resting, partial;
+    float topHeight;
+    RectangleF shown;
+    List<List<Reading>> groups = new List<List<Reading>>();
     string hovered, hot;
     float speed;
     Point mouse;
@@ -228,14 +234,15 @@ class Dashboard : Panel
     }
 
     // Returns the current value of a named number and keeps it moving towards the goal.
-    float Glide(string name, float goal, float start, float seconds, float close)
+    // "Small" ones only redraw the top of the page, and jump straight there when another window is in use.
+    float Glide(string name, float goal, float start, float seconds, float close, bool small = false)
     {
         Motion m;
-        if (!motions.TryGetValue(name, out m)) motions[name] = m = new Motion { Now = start };
+        if (!motions.TryGetValue(name, out m)) motions[name] = m = new Motion { Now = start, Small = small };
         m.Goal = goal;
         m.Speed = seconds;
         m.Close = close;
-        m.Seen = true;
+        if (small && resting) m.Now = goal;
         if (m.Now != m.Goal && !frames.Enabled)
         {
             clock.Restart();
@@ -252,20 +259,22 @@ class Dashboard : Panel
         return motions[name].Now = goal;
     }
 
-    void Kick(string name) { motions[name] = new Motion { Now = 1, Speed = 0.16f, Close = 0.01f, Seen = true }; }
+    void Kick(string name) { motions[name] = new Motion { Now = 1, Speed = 0.12f, Close = 0.02f, Small = name != "page" }; }
 
     void NextFrame()
     {
         float passed = Math.Min(0.1f, (float)clock.Elapsed.TotalSeconds);
         clock.Restart();
-        bool moving = false;
+        bool moving = false, large = snap;
         foreach (var m in motions.Values)
         {
             if (m.Now == m.Goal) continue;
             m.Now += (m.Goal - m.Now) * (1 - (float)Math.Exp(-passed / m.Speed));
             if (Math.Abs(m.Goal - m.Now) <= m.Close) m.Now = m.Goal;
             else moving = true;
+            if (!m.Small) large = true;
         }
+        if (speed != 0 || scroll != offset) large = true;
         if (speed != 0)
         {
             // Coasts after the wheel stops, slowing down a little more each frame.
@@ -284,9 +293,11 @@ class Dashboard : Panel
             else moving = true;
         }
         if (!moving) frames.Stop();
-        // Never spends more than about a quarter of one core on drawing, except while scrolling.
-        frames.Interval = Math.Max(15, Math.Min(100, (int)(paintTime * (scroll != offset || speed != 0 ? 1.3 : 4))));
-        Invalidate();
+        // Small changes get 25 frames a second and only redraw the top. Drawing is also kept to about a
+        // quarter of one core, except while scrolling.
+        frames.Interval = Math.Max(large ? 15 : 40, Math.Min(100, (int)(paintTime * (scroll != offset || speed != 0 ? 1.3 : 4))));
+        if (large) Invalidate();
+        else Invalidate(new Rectangle(0, 0, ClientSize.Width, Math.Max(0, (int)(topHeight - scroll) + 2)));
     }
 
     protected override void OnResize(EventArgs e) { snap = true; base.OnResize(e); }
@@ -315,6 +326,8 @@ class Dashboard : Panel
     public void SetData(List<Reading> list)
     {
         data = list;
+        groups = data.GroupBy(r => r.Hardware).Select(g => g.OrderBy(r => r.Sensor == SensorType.Temperature ? 0 : r.Sensor == SensorType.Load ? 1 : 2).ToList()).ToList();
+        resting = System.Windows.Forms.Form.ActiveForm == null;
         Func<HardwareType, bool> cpu = t => t == HardwareType.Cpu;
         dials = new[] {
             Pick(cpu, SensorType.Temperature, "Package", "Tctl", "Average"),
@@ -338,7 +351,7 @@ class Dashboard : Panel
                 if (history[i].Count > 61) history[i].RemoveAt(0);
             }
             var form = FindForm();
-            if (form == null || form.WindowState != FormWindowState.Minimized)
+            if (!resting && (form == null || form.WindowState != FormWindowState.Minimized))
             {
                 Kick("slide");
                 Kick("pulse");
@@ -449,7 +462,7 @@ class Dashboard : Panel
         Invalidate();
     }
 
-    void AddLink(string name, RectangleF box, Action click) { links.Add(new Link { Name = name, Box = box, Click = click }); }
+    void AddLink(string name, RectangleF box, Action click) { if (!partial) links.Add(new Link { Name = name, Box = box, Click = click }); }
 
     static Color Blend(Color a, Color b, float part)
     {
@@ -482,7 +495,7 @@ class Dashboard : Panel
     // Draws an empty card. It lights up a little while the mouse is over it.
     void Tile(Graphics g, string name, float x, float y, float w, float h, float r)
     {
-        cards.Add(new KeyValuePair<RectangleF, string>(new RectangleF(x, y, w, h), name));
+        if (!partial) cards.Add(new KeyValuePair<RectangleF, string>(new RectangleF(x, y, w, h), name));
         float glow = Glide("hover " + name, hovered == name ? 1 : 0, 0, 0.08f, 0.02f);
         Round(g, Blend(Card, Color.FromArgb(29, 34, 50), glow), x, y, w, h, r);
         using (var path = Shape(x + 0.5f, y + 0.5f, w - 1, h - 1, r))
@@ -566,11 +579,15 @@ class Dashboard : Panel
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         float s = g.DpiX / 96f;
         var timer = Stopwatch.StartNew();
-        foreach (var m in motions.Values) m.Seen = false;
+        partial = !e.ClipRectangle.Contains(ClientRectangle);
+        shown = new RectangleF(0, e.ClipRectangle.Y + scroll, ClientSize.Width, e.ClipRectangle.Height);
         g.TranslateTransform(0, -scroll);
-        links.Clear();
-        cards.Clear();
-        float slide = Glide("slide", 0, 0, 0.16f, 0.01f), turn = Glide("page", 0, 0, 0.07f, 0.01f);
+        if (!partial)
+        {
+            links.Clear();
+            cards.Clear();
+        }
+        float slide = Glide("slide", 0, 0, 0.12f, 0.02f, true), turn = Glide("page", 0, 0, 0.07f, 0.01f);
         // A newly opened page slides in from the side while it fades in.
         if (turn > 0) g.TranslateTransform((detail == null ? -30 : 30) * s * turn, 0);
         if (detail == null) PaintHome(g, s, slide);
@@ -588,9 +605,8 @@ class Dashboard : Panel
         if (!thumb.IsEmpty) Round(g, Blend(Color.FromArgb(58, 66, 92), Color.FromArgb(104, 114, 146), Glide("scrollbar", overBar || grab >= 0 ? 1 : 0, 0, 0.08f, 0.02f)), thumb.X, thumb.Y, thumb.Width, thumb.Height, thumb.Width);
 
         snap = false;
-        // The main page keeps its place while a reading is open.
-        if (detail == null) foreach (var gone in motions.Where(m => !m.Value.Seen).Select(m => m.Key).ToList()) motions.Remove(gone);
-        paintTime = paintTime * 0.8 + timer.Elapsed.TotalMilliseconds * 0.2;
+        // A partial redraw is cheaper than usual, so it doesn't count.
+        if (!partial) paintTime = paintTime * 0.8 + timer.Elapsed.TotalMilliseconds * 0.2;
     }
 
     // One line in a card: a name, a value and a bar.
@@ -604,10 +620,18 @@ class Dashboard : Panel
         if (part > 0.01f) Round(g, color, x, y + 23 * s, w * part, 4 * s, 2 * s);
     }
 
+    // Bars only animate changes big enough to see, so tiny ones cost nothing.
+    float Bar(string name, float value)
+    {
+        Motion m;
+        if (motions.TryGetValue(name, out m) && m.Now == m.Goal && (resting || Math.Abs(m.Now - value) < 3)) m.Now = value;
+        return Glide(name, value, 0, 0.12f, 0.5f);
+    }
+
     void SensorLine(Graphics g, Reading r, float x, float y, float w, float s, bool clickable)
     {
         bool bar = r.Sensor == SensorType.Temperature || r.Sensor == SensorType.Load;
-        float value = bar ? Glide("bar " + r.Key, r.Value, 0, 0.18f, 0.2f) : -1;
+        float value = bar ? Bar("bar " + r.Key, r.Value) : -1;
         Line(g, r.Key, r.Label, r.Now, value, r.Sensor == SensorType.Load ? Blue : Heat(value), x, y, w, s, 90);
         if (clickable) AddLink(r.Key, new RectangleF(x - 8 * s, y - 2 * s, w + 16 * s, 31 * s), () => Open(r, r.Label));
     }
@@ -694,6 +718,7 @@ class Dashboard : Panel
         }
         else Write(g, "Collecting readings...", normal, Soft, plot, StringAlignment.Center);
         y += h + gap;
+        topHeight = y;
 
         // Now, lowest, average and highest in the time shown.
         var facts = new[] {
@@ -761,7 +786,7 @@ class Dashboard : Panel
 
     void PaintHome(Graphics g, float s, float slide)
     {
-        float pulse = Glide("pulse", 0, 0, 0.3f, 0.01f);
+        float pulse = Glide("pulse", 0, 0, 0.14f, 0.03f, true);
         float pad = 20 * s, gap = 14 * s, width = ClientSize.Width - pad * 2, left = pad;
         if (logo != null)
         {
@@ -786,10 +811,11 @@ class Dashboard : Panel
         {
             float x = pad + i % across * (dw + gap), top = y + i / across * (dh + gap);
             var r = dials[i];
-            float value = Glide("dial " + i, r == null ? 0 : r.Value, 0, 0.18f, 0.2f);
+            float value = Glide("dial " + i, r == null ? 0 : r.Value, 0, 0.15f, 0.3f, true);
             var color = i < 2 ? Heat(value) : i == 2 ? Blue : Violet;
             float arrived = Arrive(names[i], i);
             top += (1 - arrived) * 18 * s;
+            if (!shown.IntersectsWith(new RectangleF(x, top, dw, dh))) continue;
             Tile(g, names[i], x, top, dw, dh, 16 * s);
             float size = Math.Min(dw - 30 * s, 112 * s), cx = x + (dw - size) / 2, cy = top + 18 * s;
             using (var pen = new Pen(Track, 9 * s) { StartCap = LineCap.Round, EndCap = LineCap.Round })
@@ -825,22 +851,24 @@ class Dashboard : Panel
         float cw = (width - gap * (columns - 1)) / columns, row = 32 * s;
         var bottoms = Enumerable.Repeat(y, columns).ToArray();
         int order = 3;
-        foreach (var group in data.GroupBy(r => r.Hardware))
+        topHeight = y;
+        foreach (var all in groups)
         {
-            var all = group.OrderBy(r => r.Sensor == SensorType.Temperature ? 0 : r.Sensor == SensorType.Load ? 1 : 2).ToList();
-            bool expanded = open.Contains(group.Key), more = all.Count > 6;
+            var key = all[0].Hardware;
+            bool expanded = open.Contains(key), more = all.Count > 6;
             int col = Array.IndexOf(bottoms, bottoms.Min());
             float foot = more ? 34 * s : 8 * s, goal = 54 * s + (expanded ? all.Count : Math.Min(all.Count, 6)) * row + foot;
             // Cards glide to their new place and size when one is opened or closed.
-            float x = Place("x " + group.Key, pad + col * (cw + gap)), top = Place("y " + group.Key, bottoms[col]), h = Place("h " + group.Key, goal);
+            float x = Place("x " + key, pad + col * (cw + gap)), top = Place("y " + key, bottoms[col]), h = Place("h " + key, goal);
             bottoms[col] += goal + gap;
-            float arrived = Arrive(group.Key, ++order);
+            float arrived = Arrive(key, ++order);
             top += (1 - arrived) * 18 * s;
-            Tile(g, group.Key, x, top, cw, h, 16 * s);
+            if (!shown.IntersectsWith(new RectangleF(x, top, cw, h))) continue;
+            Tile(g, key, x, top, cw, h, 16 * s);
             float inner = x + 18 * s, iw = cw - 36 * s, ry = top + 48 * s;
             Color tint;
             float tag = Badge(g, Kind(all[0].Type, out tint), tint, inner + iw, top + 16 * s, s);
-            Write(g, group.Key, bold, Ink, new RectangleF(inner - 2 * s, top + 12 * s, iw - tag - 6 * s, 28 * s), StringAlignment.Near);
+            Write(g, key, bold, Ink, new RectangleF(inner - 2 * s, top + 12 * s, iw - tag - 6 * s, 28 * s), StringAlignment.Near);
             var clip = g.Save();
             g.SetClip(new RectangleF(x, top, cw, h - foot - 6 * s), CombineMode.Intersect);
             foreach (var r in all)
@@ -854,7 +882,6 @@ class Dashboard : Panel
             {
                 var box = new RectangleF(inner - 2 * s, top + h - foot, iw, 24 * s);
                 Write(g, expanded ? "Show less" : "Show " + (all.Count - 6) + " more", normal, Blue, box, StringAlignment.Near);
-                var key = group.Key;
                 AddLink("more " + key, box, () => { if (!open.Remove(key)) open.Add(key); });
             }
             Veil(g, arrived, x, top, cw, h);
@@ -931,7 +958,7 @@ class MainForm : Form
     readonly Dashboard view;
     readonly Label status = new Label();
     readonly Pill enable, update;
-    const int Version = 6;
+    const int Version = 7;
     const string DownloadSite = "https://raw.githubusercontent.com/BurBwastaken/pc-stats-downloads/main/";
     readonly Timer timer = new Timer { Interval = 100 };
     readonly Queue<string> waiting = new Queue<string>(new[] { "Cpu", "Memory", "Gpu", "Motherboard", "Controller", "Storage" });
@@ -940,6 +967,7 @@ class MainForm : Form
     Computer computer;
     Task pending;
     int ticks;
+    bool settled;
 
     public MainForm()
     {
@@ -978,6 +1006,8 @@ class MainForm : Form
         ActiveControl = view;
 
         timer.Tick += (s, e) => Poll();
+        // Readings slow down while the window is minimised and catch up when it returns.
+        Resize += (s, e) => { if (WindowState != FormWindowState.Minimized && timer.Interval == 5000) timer.Interval = 50; };
         Shown += (s, e) => { Poll(); timer.Start(); CheckForUpdate(); };
         FormClosed += (s, e) =>
         {
@@ -1093,7 +1123,13 @@ class MainForm : Form
             var list = await task;
             if (IsDisposed) return;
             view.SetData(list);
-            timer.Interval = waiting.Count > 0 ? 100 : 1000;
+            timer.Interval = waiting.Count > 0 ? 100 : WindowState == FormWindowState.Minimized ? 5000 : 1000;
+            if (waiting.Count == 0 && !settled)
+            {
+                // Loading the sensor library leaves a lot behind.
+                settled = true;
+                GC.Collect();
+            }
             status.Text = problems.Count > 0 ? "Problem (details in PCStats-log.txt): " + string.Join("; ", problems)
                 : waiting.Count > 0 ? "Still loading more sensors..."
                 : "Sensor reading by LibreHardwareMonitor (MPL 2.0)";
