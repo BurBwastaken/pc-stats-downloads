@@ -134,7 +134,11 @@ fn run() {
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
         // Lets a reading that is under way finish, so no sensor is left half asked.
         if let Some(w) = app.worker.take() { worker::stop(w) }
-        if let Some(exe) = NEXT.get() { if let Err(e) = std::process::Command::new(exe).spawn() { log("update", &e.to_string()) } }
+        if let Some(exe) = NEXT.get() {
+            // Opened the way a double-click does, so Windows can ask for admin rights if the new version needs them.
+            let opened = ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&exe.display().to_string()).as_ptr(), null(), null(), SW_SHOWNORMAL) as usize;
+            if opened <= 32 { log("update", &format!("could not open the new version ({opened})")) }
+        }
     }
     std::process::exit(0)
 }
