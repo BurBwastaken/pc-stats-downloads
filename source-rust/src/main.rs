@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Compared with rust-version.txt on the download page.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const DOWNLOAD: &str = "PCStats-Rust.exe";
 
 const READINGS: u32 = WM_APP + 1;
@@ -256,7 +256,13 @@ impl App {
         let window = self.window as isize;
         in_background("driver", move || {
             let _ = std::process::Command::new("winget").args(["install", "-e", "--id", "namazso.PawnIO", "--accept-source-agreements", "--accept-package-agreements"]).status();
-            if driver_installed() { return post(window, PILL, 0, (false, "Installed. Close PC Stats and open it again.")) }
+            if driver_installed() {
+                // Opens again by itself, now with every sensor.
+                post(window, PILL, 0, (false, "Installed. Restarting..."));
+                if let Ok(exe) = std::env::current_exe() { let _ = NEXT.set(exe); }
+                unsafe { PostMessageW(window as _, WM_CLOSE, 0, 0); }
+                return
+            }
             post(window, PILL, 0, (true, "Couldn't install it automatically. Get it from pawnio.eu, then reopen."));
             unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("https://pawnio.eu").as_ptr(), null(), null(), SW_SHOWNORMAL); }
         });
@@ -272,7 +278,7 @@ impl App {
     }
 }
 
-/// Set once the new version is in place, so it is opened when this one has closed.
+/// The app to open when this one has closed: after an update, and after the sensor driver was installed.
 static NEXT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 fn beside(exe: &std::path::Path, end: &str) -> std::path::PathBuf { let mut p = exe.as_os_str().to_owned(); p.push(end); p.into() }
