@@ -33,7 +33,7 @@ enum Card { Dial(usize), Group(u64), Graph, Fact(usize), Apps, Others, Spec(usiz
 struct Motion { now: f32, goal: f32, speed: f32, close: f32, area: Option<Rect>, small: bool, drawn: f32 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Click { Open(u32, Option<usize>), Specs, Back, Minutes(u32), More(u64), Pill(usize), Check }
+pub enum Click { Open(u32, Option<usize>), Specs, Back, Minutes(u32), More(u64), Pill(usize), Check, Copy }
 #[derive(Clone, Copy)]
 struct Link { area: Rect, click: Click }
 
@@ -102,14 +102,14 @@ pub struct View {
     motions: HashMap<M, Motion>, pub running: bool, clock: Instant, paint_ms: f32,
     offset: i32, content: i32, scroll: f32, speed: f32, drawn: i32, grab: Option<i32>, over_bar: bool,
     snap: bool, resting: bool, hovered: Option<Card>, hot: Option<Click>, mouse: (f32, f32), down: Option<Click>,
-    detail: Option<u32>, detail_title: String, home_offset: i32, minutes: u32, on_specs: bool, specs: Option<Vec<Spec>>,
+    detail: Option<u32>, detail_title: String, home_offset: i32, minutes: u32, on_specs: bool, specs: Option<Vec<Spec>>, copied: Option<bool>,
     pub app_kind: Option<Use>, apps: Option<Vec<App>>, app_problem: Option<&'static str>,
     pub pills: [Pill; 2], status: String, check: String, checking: bool, check_box: Rect,
     damage: Vec<Rect>, all: bool, bottom: bool, trends: [Rect; 4],
 }
 
 /// What the window has to do after something happened here.
-pub enum Then { Nothing, Pill(usize), ReadApps, ReadSpecs, Check }
+pub enum Then { Nothing, Pill(usize), ReadApps, ReadSpecs, Check, Copy(String) }
 
 struct Paint<'a, 'b> { g: &'a Gfx<'b>, damage: &'a [Rect], all: bool }
 impl Paint<'_, '_> { fn sees(&self, r: Rect) -> bool { self.all || self.damage.iter().any(|d| d.meets(&r)) } }
@@ -120,7 +120,7 @@ impl View {
         View { s, w: 0.0, h: 0.0, full_h: 0.0, data: vec![], groups: vec![], dials: [None; 4], history: Default::default(), past: HashMap::new(), last_point: 0, start: Instant::now(),
             open: HashSet::new(), links: vec![], cards: vec![], rows: HashMap::new(), motions: HashMap::new(), running: false, clock: Instant::now(), paint_ms: 5.0,
             offset: 0, content: 0, scroll: 0.0, speed: 0.0, drawn: 0, grab: None, over_bar: false, snap: true, resting: false, hovered: None, hot: None, mouse: (-1.0, -1.0), down: None,
-            detail: None, detail_title: String::new(), home_offset: 0, minutes: 1, on_specs: false, specs: None, app_kind: None, apps: None, app_problem: None,
+            detail: None, detail_title: String::new(), home_offset: 0, minutes: 1, on_specs: false, specs: None, copied: None, app_kind: None, apps: None, app_problem: None,
             pills: [pill("Missing temperatures? Click to install the free PawnIO sensor driver", BLUE), pill("", TEAL)], status: String::new(), check: "Check for updates".into(), checking: false, check_box: Rect::default(), damage: vec![], all: true, bottom: true, trends: [Rect::default(); 4] }
     }
 
@@ -307,6 +307,8 @@ impl View {
     }
     pub fn measured(&self) -> bool { self.apps.is_some() }
 
+    /// Shows for a moment whether copying worked.
+    pub fn copied(&mut self, worked: Option<bool>) { self.copied = worked; if self.on_specs { self.all = true } }
     pub fn set_specs(&mut self, list: Vec<Spec>) { if self.specs.as_ref() != Some(&list) { self.specs = Some(list); if self.on_specs { self.all = true } } }
 
     // ---- Pages ----
@@ -344,6 +346,7 @@ impl View {
             Click::Minutes(m) => { self.minutes = m; self.all = true }
             Click::More(g) => { if !self.open.remove(&g) { self.open.insert(g); } self.all = true }
             Click::Pill(i) => return Then::Pill(i),
+            Click::Copy => if let Some(l) = &self.specs { return Then::Copy(crate::specs::as_text(l)) },
             Click::Check => { self.check = "Checking...".into(); self.checking = true; self.bottom = true; return Then::Check }
         }
         Then::Nothing
@@ -633,8 +636,8 @@ impl View {
         let s = self.s;
         let w = p.g.width(text, Font::Normal) + 20.0 * s;
         let r = rect(right - w, y, w, 28.0 * s);
-        let id = match click { Click::Minutes(m) => m, Click::Specs => u32::MAX, _ => 0 };
-        let light = self.glide(M::Choice(id), if on { 1.0 } else if self.hot == Some(click) { if click == Click::Specs { 1.0 } else { 0.4 } } else if click == Click::Specs { 0.5 } else { 0.0 }, if on { 1.0 } else { 0.0 }, 0.08, 0.02, Some(r.whole()));
+        let id = match click { Click::Minutes(m) => m, Click::Specs => u32::MAX, Click::Copy => u32::MAX - 1, _ => 0 };
+        let light = self.glide(M::Choice(id), if on { 1.0 } else if self.hot == Some(click) { if matches!(click, Click::Specs | Click::Copy) { 1.0 } else { 0.4 } } else if matches!(click, Click::Specs | Click::Copy) { 0.5 } else { 0.0 }, if on { 1.0 } else { 0.0 }, 0.08, 0.02, Some(r.whole()));
         p.g.round(blend(CARD, rgb(62, 74, 112), light), r, 14.0 * s);
         p.g.text(text, Font::Normal, blend(SOFT, INK, light), r, Align::Middle);
         self.links.push(Link { area: r, click });
@@ -776,6 +779,7 @@ impl View {
             self.content = (y + 60.0 * s) as i32;
             return
         };
+        self.choice(p, match self.copied { None => "Copy", Some(true) => "Copied", Some(false) => "Couldn't copy" }, Click::Copy, false, pad + width, 16.0 * s);
         let columns = if width > 620.0 * s { 2 } else { 1 };
         let (cw, row) = ((width - gap * (columns - 1) as f32) / columns as f32, 28.0 * s);
         let mut bottoms = [y; 2];

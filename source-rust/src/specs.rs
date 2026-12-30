@@ -34,6 +34,17 @@ pub fn read() -> Vec<Spec> {
     all
 }
 
+/// Everything on the page as plain text, for pasting somewhere else.
+pub fn as_text(list: &[Spec]) -> String {
+    let mut t = String::from("PC specs\r\n");
+    for s in list {
+        let part = match s.part { Part::Cpu => "Processor", Part::Gpu => "Graphics", Part::Memory => "Memory", Part::Board => "Motherboard", Part::Drives => "Storage", Part::Screens => "Displays", Part::Windows => "System", Part::Network => "Network", Part::Sound => "Sound" };
+        t += &if s.title == part { format!("\r\n{part}\r\n") } else { format!("\r\n{part}: {}\r\n", s.title) };
+        for (name, value) in &s.rows { t += &if value.is_empty() { format!("  {name}\r\n") } else { format!("  {name}: {value}\r\n") } }
+    }
+    t
+}
+
 // ---- Small helpers ----
 
 fn row(rows: &mut Vec<(String, String)>, name: &str, value: impl Into<String>) { let v = value.into(); if !v.is_empty() { rows.push((name.into(), v)) } }
@@ -422,6 +433,13 @@ mod tests {
         let (name, size) = screen_facts(&e);
         assert_eq!((name.as_str(), inches(size).as_str()), ("DELL S2721DGF", "27\""));
         assert_eq!(inches(15.6), "15.6\"");
+    }
+
+    #[test]
+    fn copied_text() {
+        let s = |part, title: &str, rows: &[(&str, &str)]| Spec { part, title: title.into(), rows: rows.iter().map(|r| (r.0.into(), r.1.into())).collect() };
+        assert_eq!(as_text(&[s(Part::Cpu, "AMD Ryzen 5", &[("Cores", "6")]), s(Part::Sound, "Sound", &[("Realtek Audio", "")])]),
+            "PC specs\r\n\r\nProcessor: AMD Ryzen 5\r\n  Cores: 6\r\n\r\nSound\r\n  Realtek Audio\r\n");
     }
 
     #[test]

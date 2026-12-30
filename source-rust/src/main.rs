@@ -38,6 +38,7 @@ const SPECS: u32 = WM_APP + 5;
 const CHECKED: u32 = WM_APP + 6;
 const FRAMES: usize = 1;
 const APP_TIMER: usize = 2;
+const COPY_TIMER: usize = 3;
 
 pub fn log(place: &str, text: &str) {
     static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -138,6 +139,29 @@ fn run() {
     std::process::exit(0)
 }
 
+/// Puts text on the clipboard. Another app can be holding it for a moment, so this tries a few times.
+fn copy(window: HWND, text: &str) -> bool {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    let text = wide(text);
+    unsafe {
+        if !(0..5).any(|i| { if i > 0 { std::thread::sleep(std::time::Duration::from_millis(20)) } OpenClipboard(window) != 0 }) { return false }
+        let mut done = false;
+        let block = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+        if !block.is_null() {
+            let to = GlobalLock(block) as *mut u16;
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+                GlobalUnlock(block);
+                // From here Windows owns the text, unless it says no. 13 is plain text.
+                done = EmptyClipboard() != 0 && !SetClipboardData(13, block as _).is_null();
+            }
+            if !done { GlobalFree(block); }
+        }
+        CloseClipboard();
+        done
+    }
+}
+
 fn in_background(name: &str, f: impl FnOnce() + Send + 'static) { let _ = std::thread::Builder::new().name(name.into()).stack_size(256 * 1024).spawn(f); }
 
 /// Looks for a newer version. Finding one always shows the update button. `asked` also shows the answer when there is none.
@@ -233,6 +257,10 @@ impl App {
             Then::Nothing => {}
             Then::ReadApps => { unsafe { SetTimer(self.window, APP_TIMER, 1000, None); } self.read_apps() }
             Then::ReadSpecs => { let window = self.window as isize; in_background("specs", move || post(window, SPECS, 0, specs::read())) }
+            Then::Copy(text) => {
+                self.view.copied(Some(copy(self.window, &text)));
+                unsafe { SetTimer(self.window, COPY_TIMER, 2000, None); }
+            }
             Then::Check => check(self.window as isize, true),
             Then::Pill(0) => self.install_driver(),
             Then::Pill(_) => self.do_update(),
@@ -348,6 +376,7 @@ unsafe fn handle(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             if !app.view.running { app.stop_time() } else if next != app.frames { app.frames = next; SetTimer(hwnd, FRAMES, next, None); }
             app.refresh();
         }
+        WM_TIMER if w == COPY_TIMER => { KillTimer(hwnd, COPY_TIMER); app.view.copied(None); app.refresh() }
         WM_TIMER if w == APP_TIMER => app.read_apps(),
         READINGS => { app.view.update(*Box::from_raw(l as *mut worker::Update), app.minimised); app.refresh() }
         APPS => {
