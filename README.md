@@ -12,4 +12,6 @@ Two bundled libraries, DiskInfoToolkit and RAMSPDToolkit (both MPL 2.0), are lig
 
 `PCStats-Rust.exe` is the same app rewritten in Rust so it uses far less of your PC. It is separate from `PCStats.exe` and updates on its own.
 
+It opens without admin rights. Processor and motherboard temperatures and fan speeds need them, so there is a button to restart the app as admin.
+
 Its code is in `source-rust/`. The sensor code in `source-rust/src/sensors/` is ported from LibreHardwareMonitor and is under the [MPL 2.0](https://www.mozilla.org/MPL/2.0/). To build it: `cargo build --release --target x86_64-pc-windows-gnu` (needs mingw-w64).

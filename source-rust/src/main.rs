@@ -121,7 +121,10 @@ fn run() {
 
         let app = &mut *APP;
         app.window = hwnd;
-        if !driver_installed() { app.view.reveal(0, false) }
+        if !is_admin() {
+            app.view.pill(0, true, ASK_ADMIN);
+            app.view.reveal(0, false)
+        } else if !driver_installed() { app.view.reveal(0, false) }
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
         let target = hwnd as isize;
@@ -158,6 +161,15 @@ fn check(window: isize, asked: bool) {
 fn post<T>(window: isize, message: u32, w: usize, what: T) {
     let p = Box::into_raw(Box::new(what));
     unsafe { if PostMessageW(window as _, message, w, p as _) == 0 { drop(Box::from_raw(p)) } }
+}
+
+const ASK_ADMIN: &str = "For more temperatures and fan speeds, click to restart as admin";
+
+/// The processor and motherboard sensors can only be read by an app that was opened as administrator. Everything else works without.
+fn is_admin() -> bool {
+    #[cfg(feature = "demo")]
+    if std::env::var("NOADMIN").is_ok() { return false }
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
 fn driver_installed() -> bool {
@@ -234,7 +246,7 @@ impl App {
             Then::ReadApps => { unsafe { SetTimer(self.window, APP_TIMER, 1000, None); } self.read_apps() }
             Then::ReadSpecs => { let window = self.window as isize; in_background("specs", move || post(window, SPECS, 0, specs::read())) }
             Then::Check => check(self.window as isize, true),
-            Then::Pill(0) => self.install_driver(),
+            Then::Pill(0) => if is_admin() { self.install_driver() } else { self.restart_as_admin() },
             Then::Pill(_) => self.do_update(),
         }
     }
@@ -248,6 +260,16 @@ impl App {
             let list = std::panic::catch_unwind(|| apps::read(kind)).unwrap_or_else(|_| Err("stopped".into()));
             if let Err(e) = &list { log("apps", e) }
             post(window, APPS, 0, (kind, list));
+        });
+    }
+
+    /// Windows asks first. When the answer is no, this window simply stays open.
+    fn restart_as_admin(&mut self) {
+        self.view.pill(0, false, "Waiting for Windows to ask you...");
+        let window = self.window as isize;
+        in_background("restart as admin", move || unsafe {
+            let opened = std::env::current_exe().is_ok_and(|exe| ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.display().to_string()).as_ptr(), null(), null(), SW_SHOWNORMAL) as usize > 32);
+            if opened { PostMessageW(window as _, WM_CLOSE, 0, 0); } else { post(window, PILL, 0, (true, ASK_ADMIN)) }
         });
     }
 

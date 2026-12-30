@@ -1,4 +1,4 @@
-// Puts the icon, the version details and the "run as administrator" request into the app.
+// Puts the icon, the version details and the settings Windows needs into the app.
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=app.manifest");
