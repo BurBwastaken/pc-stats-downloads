@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Compared with rust-version.txt on the download page.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const DOWNLOAD: &str = "PCStats-Rust.exe";
 
 const READINGS: u32 = WM_APP + 1;
@@ -35,6 +35,7 @@ const APPS: u32 = WM_APP + 2;
 const NEWER: u32 = WM_APP + 3;
 const PILL: u32 = WM_APP + 4;
 const SPECS: u32 = WM_APP + 5;
+const CHECKED: u32 = WM_APP + 6;
 const FRAMES: usize = 1;
 const APP_TIMER: usize = 2;
 
@@ -125,10 +126,7 @@ fn run() {
         UpdateWindow(hwnd);
         let target = hwnd as isize;
         app.worker = Some(worker::start(move |u| post(target, READINGS, 0, u)));
-        in_background("update check", move || match net::get("rust-version.txt") {
-            Ok(t) => if String::from_utf8_lossy(&t).trim().parse::<u32>().is_ok_and(|v| v > VERSION) { post(target, NEWER, 0, ()) },
-            Err(e) => log("update check", &e),
-        });
+        check(target, false);
 
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
@@ -139,6 +137,20 @@ fn run() {
 }
 
 fn in_background(name: &str, f: impl FnOnce() + Send + 'static) { let _ = std::thread::Builder::new().name(name.into()).stack_size(256 * 1024).spawn(f); }
+
+/// Looks for a newer version. Finding one always shows the update button. `asked` also shows the answer when there is none.
+fn check(window: isize, asked: bool) {
+    in_background("update check", move || {
+        let answer = net::get("rust-version.txt").and_then(|t| String::from_utf8_lossy(&t).trim().parse::<u32>().map_err(|_| "the version number made no sense".into()));
+        if let Err(e) = &answer { log("update check", e) }
+        match answer {
+            Ok(v) if v > VERSION => post(window, NEWER, 0, ()),
+            _ if !asked => {}
+            Ok(_) => post(window, CHECKED, 0, format!("You have the latest version ({VERSION})")),
+            Err(_) => post(window, CHECKED, 0, "Couldn't check. Try again".to_string()),
+        }
+    });
+}
 
 /// Hands something to the window from another thread.
 fn post<T>(window: isize, message: u32, w: usize, what: T) {
@@ -219,6 +231,7 @@ impl App {
             Then::Nothing => {}
             Then::ReadApps => { unsafe { SetTimer(self.window, APP_TIMER, 1000, None); } self.read_apps() }
             Then::ReadSpecs => { let window = self.window as isize; in_background("specs", move || post(window, SPECS, 0, specs::read())) }
+            Then::Check => check(self.window as isize, true),
             Then::Pill(0) => self.install_driver(),
             Then::Pill(_) => self.do_update(),
         }
@@ -318,6 +331,9 @@ unsafe fn handle(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             app.refresh();
         }
         SPECS => { app.view.set_specs(*Box::from_raw(l as *mut Vec<specs::Spec>)); app.refresh() }
+        CHECKED => { app.view.checked(*Box::from_raw(l as *mut String)); app.refresh() }
+        // Two checks can find the same update. The button must not come back while it is already downloading.
+        NEWER if app.view.pills[1].shown => {}
         NEWER => { app.view.pill(1, true, "A new version is ready. Click here to update and restart."); app.view.reveal(1, true); app.refresh() }
         PILL => { let (on, text) = *Box::from_raw(l as *mut (bool, &str)); app.view.pill(w, on, text); app.refresh() }
         WM_DEVICECHANGE => if matches!(w, 7 | 0x8000 | 0x8004) { worker::plugged() },

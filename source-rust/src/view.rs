@@ -25,7 +25,7 @@ const COAST: f32 = 0.32;
 
 /// Every number that can move has a name.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum M { Slide, Pulse, Page, Scrollbar, Dial(usize), Chevron(usize), Bar(u32), Hover(Card), Arrive(Card), Choice(u32), X(u64), Y(u64), H(u64), Span, Ceiling(u32), Apps, App(u64), Spot(u64), Pill(usize), Grow(usize) }
+enum M { Slide, Pulse, Page, Scrollbar, Dial(usize), Chevron(usize), Bar(u32), Hover(Card), Arrive(Card), Choice(u32), X(u64), Y(u64), H(u64), Span, Ceiling(u32), Apps, App(u64), Spot(u64), Pill(usize), Grow(usize), Check }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Card { Dial(usize), Group(u64), Graph, Fact(usize), Apps, Others, Spec(usize) }
 
@@ -33,7 +33,7 @@ enum Card { Dial(usize), Group(u64), Graph, Fact(usize), Apps, Others, Spec(usiz
 struct Motion { now: f32, goal: f32, speed: f32, close: f32, area: Option<Rect>, small: bool, drawn: f32 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Click { Open(u32, Option<usize>), Specs, Back, Minutes(u32), More(u64), Pill(usize) }
+pub enum Click { Open(u32, Option<usize>), Specs, Back, Minutes(u32), More(u64), Pill(usize), Check }
 #[derive(Clone, Copy)]
 struct Link { area: Rect, click: Click }
 
@@ -104,12 +104,12 @@ pub struct View {
     snap: bool, resting: bool, hovered: Option<Card>, hot: Option<Click>, mouse: (f32, f32), down: Option<Click>,
     detail: Option<u32>, detail_title: String, home_offset: i32, minutes: u32, on_specs: bool, specs: Option<Vec<Spec>>,
     pub app_kind: Option<Use>, apps: Option<Vec<App>>, app_problem: Option<&'static str>,
-    pub pills: [Pill; 2], status: String,
+    pub pills: [Pill; 2], status: String, check: String, checking: bool, check_box: Rect,
     damage: Vec<Rect>, all: bool, bottom: bool, trends: [Rect; 4],
 }
 
 /// What the window has to do after something happened here.
-pub enum Then { Nothing, Pill(usize), ReadApps, ReadSpecs }
+pub enum Then { Nothing, Pill(usize), ReadApps, ReadSpecs, Check }
 
 struct Paint<'a, 'b> { g: &'a Gfx<'b>, damage: &'a [Rect], all: bool }
 impl Paint<'_, '_> { fn sees(&self, r: Rect) -> bool { self.all || self.damage.iter().any(|d| d.meets(&r)) } }
@@ -121,7 +121,7 @@ impl View {
             open: HashSet::new(), links: vec![], cards: vec![], rows: HashMap::new(), motions: HashMap::new(), running: false, clock: Instant::now(), paint_ms: 5.0,
             offset: 0, content: 0, scroll: 0.0, speed: 0.0, drawn: 0, grab: None, over_bar: false, snap: true, resting: false, hovered: None, hot: None, mouse: (-1.0, -1.0), down: None,
             detail: None, detail_title: String::new(), home_offset: 0, minutes: 1, on_specs: false, specs: None, app_kind: None, apps: None, app_problem: None,
-            pills: [pill("Missing temperatures? Click to install the free PawnIO sensor driver", BLUE), pill("", TEAL)], status: String::new(), damage: vec![], all: true, bottom: true, trends: [Rect::default(); 4] }
+            pills: [pill("Missing temperatures? Click to install the free PawnIO sensor driver", BLUE), pill("", TEAL)], status: String::new(), check: "Check for updates".into(), checking: false, check_box: Rect::default(), damage: vec![], all: true, bottom: true, trends: [Rect::default(); 4] }
     }
 
     fn now(&self) -> u32 { self.start.elapsed().as_millis() as u32 }
@@ -182,7 +182,7 @@ impl View {
             m.drawn = m.now;
             match (name, m.area) {
                 (M::Slide, None) => self.damage.extend(self.trends.iter().map(|t| rect(t.x, t.y - 2.0, t.w, t.h + 4.0))),
-                (M::Pill(_), _) => self.bottom = true,
+                (M::Pill(_) | M::Check, _) => self.bottom = true,
                 (M::Grow(_), _) => { self.bottom = true; self.all = true; large = true }
                 (_, Some(a)) => self.damage.push(a),
                 _ => { self.all = true; large = true }
@@ -233,6 +233,9 @@ impl View {
         self.bottom = true;
     }
     pub fn pill(&mut self, i: usize, on: bool, text: &str) { self.pills[i].on = on; self.pills[i].text = text.into(); self.bottom = true }
+
+    /// Shows what came out of looking for an update.
+    pub fn checked(&mut self, text: String) { self.check = text; self.checking = false; self.bottom = true }
 
     // ---- Readings ----
 
@@ -341,6 +344,7 @@ impl View {
             Click::Minutes(m) => { self.minutes = m; self.all = true }
             Click::More(g) => { if !self.open.remove(&g) { self.open.insert(g); } self.all = true }
             Click::Pill(i) => return Then::Pill(i),
+            Click::Check => { self.check = "Checking...".into(); self.checking = true; self.bottom = true; return Then::Check }
         }
         Then::Nothing
     }
@@ -416,6 +420,7 @@ impl View {
     }
 
     fn link_at(&self, x: f32, y: f32) -> Option<Click> {
+        if y >= self.h && !self.checking && !self.pills[1].shown && self.check_box.has(x, y) { return Some(Click::Check) }
         if y >= self.h { return (0..2).find(|i| self.pills[*i].shown && self.pills[*i].on && self.pill_box(*i).has(x, y)).map(Click::Pill) }
         if self.on_bar(x) { return None }
         self.links.iter().rev().find(|l| l.area.has(x, y + self.drawn as f32)).map(|l| l.click)
@@ -436,7 +441,7 @@ impl View {
         // Only what the mouse left and what it reached need drawing.
         for c in [self.hovered, card].into_iter().flatten() { self.touch(c) }
         for l in [self.hot, link].into_iter().flatten() {
-            if let Click::Pill(_) = l { self.bottom = true }
+            if let Click::Pill(_) | Click::Check = l { self.bottom = true }
             for k in &self.links { if k.click == l { self.damage.push(k.area.whole()) } }
         }
         if over != self.over_bar { if let Some(t) = self.thumb() { self.damage.push(rect(t.x, t.y + self.drawn as f32, t.w, t.h).whole()) } }
@@ -552,7 +557,18 @@ impl View {
         let g = Gfx::new(to, kit, &[area]);
         g.fill(BACK, area);
         let line = (36.0 * s).floor();
-        g.text(&self.status, Font::Normal, rgb(139, 147, 170), rect(16.0 * s, self.full_h - line, self.w - 32.0 * s, line), Align::Left);
+        let mut room = self.w - 32.0 * s;
+        // Once an update is found, its big button takes over from this small one.
+        if !self.pills[1].shown {
+            let w = g.width(&self.check, Font::Normal) + 20.0 * s;
+            let r = rect(self.w - 20.0 * s - w, self.full_h - line + 3.0 * s, w, 26.0 * s);
+            self.check_box = r;
+            let light = self.glide(M::Check, if self.checking { 0.0 } else if self.hot == Some(Click::Check) { 1.0 } else { 0.5 }, 0.5, 0.08, 0.02, None);
+            g.round(blend(CARD, rgb(62, 74, 112), light), r, 13.0 * s);
+            g.text(&self.check, Font::Normal, blend(SOFT, INK, light), r, Align::Middle);
+            room = r.x - 24.0 * s;
+        }
+        g.text(&self.status, Font::Normal, rgb(139, 147, 170), rect(16.0 * s, self.full_h - line, room, line), Align::Left);
         for i in 0..2 {
             if !self.pills[i].shown { continue }
             let b = self.pill_box(i);

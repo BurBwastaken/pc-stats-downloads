@@ -26,12 +26,15 @@ pub fn get(file: &str) -> Result<Vec<u8>, String> {
         let (mut code, mut size) = (0u32, 4u32);
         WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), &mut code as *mut u32 as _, &mut size, null_mut());
         if code != 200 { return Err(format!("the page answered {code}")) }
+        // How much should come, so a download that was cut off is never mistaken for a whole one.
+        let (mut whole, mut size) = (0u32, 4u32);
+        let told = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null(), &mut whole as *mut u32 as _, &mut size, null_mut()) != 0;
         let mut all = Vec::new();
         let mut part = vec![0u8; 32768];
         loop {
             let mut n = 0;
             if WinHttpReadData(request.0, part.as_mut_ptr() as _, part.len() as u32, &mut n) == 0 { return Err(fail("read")) }
-            if n == 0 { return Ok(all) }
+            if n == 0 { return if told && all.len() != whole as usize { Err(format!("only {} of {whole} bytes came", all.len())) } else { Ok(all) } }
             all.extend_from_slice(&part[..n as usize]);
         }
     }
