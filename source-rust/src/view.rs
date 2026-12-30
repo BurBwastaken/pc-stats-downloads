@@ -3,6 +3,7 @@
 use crate::apps::{self, App, Use};
 use crate::gfx::*;
 use crate::sensors::{HwType, Kind};
+use crate::specs::{Part, Spec};
 use crate::worker::Update;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
@@ -26,13 +27,13 @@ const COAST: f32 = 0.32;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum M { Slide, Pulse, Page, Scrollbar, Dial(usize), Chevron(usize), Bar(u32), Hover(Card), Arrive(Card), Choice(u32), X(u64), Y(u64), H(u64), Span, Ceiling(u32), Apps, App(u64), Spot(u64), Pill(usize), Grow(usize) }
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Card { Dial(usize), Group(u64), Graph, Fact(usize), Apps, Others }
+enum Card { Dial(usize), Group(u64), Graph, Fact(usize), Apps, Others, Spec(usize) }
 
 /// One moving number: it glides from where it is to where it should be. `area` is the part of the page it changes, or None for all of it.
 struct Motion { now: f32, goal: f32, speed: f32, close: f32, area: Option<Rect>, small: bool, drawn: f32 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Click { Open(u32, Option<usize>), Back, Minutes(u32), More(u64), Pill(usize) }
+pub enum Click { Open(u32, Option<usize>), Specs, Back, Minutes(u32), More(u64), Pill(usize) }
 #[derive(Clone, Copy)]
 struct Link { area: Rect, click: Click }
 
@@ -78,6 +79,19 @@ fn tag(ty: HwType) -> (&'static str, Color) {
         _ => ("OTHER", SOFT),
     }
 }
+fn part_tag(p: Part) -> (&'static str, Color) {
+    match p {
+        Part::Cpu => ("CPU", BLUE),
+        Part::Gpu => ("GPU", TEAL),
+        Part::Memory => ("MEMORY", VIOLET),
+        Part::Board => ("BOARD", SOFT),
+        Part::Drives => ("STORAGE", AMBER),
+        Part::Screens => ("DISPLAY", TEAL),
+        Part::Windows => ("SYSTEM", BLUE),
+        Part::Network => ("NETWORK", VIOLET),
+        Part::Sound => ("SOUND", AMBER),
+    }
+}
 fn app_kind(ty: HwType) -> Option<Use> { match ty { HwType::Cpu => Some(Use::Cpu), HwType::Memory => Some(Use::Memory), t if t.is_gpu() => Some(Use::Gpu), _ => None } }
 
 pub struct View {
@@ -88,14 +102,14 @@ pub struct View {
     motions: HashMap<M, Motion>, pub running: bool, clock: Instant, paint_ms: f32,
     offset: i32, content: i32, scroll: f32, speed: f32, drawn: i32, grab: Option<i32>, over_bar: bool,
     snap: bool, resting: bool, hovered: Option<Card>, hot: Option<Click>, mouse: (f32, f32), down: Option<Click>,
-    detail: Option<u32>, detail_title: String, home_offset: i32, minutes: u32,
+    detail: Option<u32>, detail_title: String, home_offset: i32, minutes: u32, on_specs: bool, specs: Option<Vec<Spec>>,
     pub app_kind: Option<Use>, apps: Option<Vec<App>>, app_problem: Option<&'static str>,
     pub pills: [Pill; 2], status: String,
     damage: Vec<Rect>, all: bool, bottom: bool, trends: [Rect; 4],
 }
 
 /// What the window has to do after something happened here.
-pub enum Then { Nothing, Pill(usize), ReadApps }
+pub enum Then { Nothing, Pill(usize), ReadApps, ReadSpecs }
 
 struct Paint<'a, 'b> { g: &'a Gfx<'b>, damage: &'a [Rect], all: bool }
 impl Paint<'_, '_> { fn sees(&self, r: Rect) -> bool { self.all || self.damage.iter().any(|d| d.meets(&r)) } }
@@ -106,11 +120,12 @@ impl View {
         View { s, w: 0.0, h: 0.0, full_h: 0.0, data: vec![], groups: vec![], dials: [None; 4], history: Default::default(), past: HashMap::new(), last_point: 0, start: Instant::now(),
             open: HashSet::new(), links: vec![], cards: vec![], rows: HashMap::new(), motions: HashMap::new(), running: false, clock: Instant::now(), paint_ms: 5.0,
             offset: 0, content: 0, scroll: 0.0, speed: 0.0, drawn: 0, grab: None, over_bar: false, snap: true, resting: false, hovered: None, hot: None, mouse: (-1.0, -1.0), down: None,
-            detail: None, detail_title: String::new(), home_offset: 0, minutes: 1, app_kind: None, apps: None, app_problem: None,
+            detail: None, detail_title: String::new(), home_offset: 0, minutes: 1, on_specs: false, specs: None, app_kind: None, apps: None, app_problem: None,
             pills: [pill("Missing temperatures? Click to install the free PawnIO sensor driver", BLUE), pill("", TEAL)], status: String::new(), damage: vec![], all: true, bottom: true, trends: [Rect::default(); 4] }
     }
 
     fn now(&self) -> u32 { self.start.elapsed().as_millis() as u32 }
+    fn at_home(&self) -> bool { self.detail.is_none() && !self.on_specs }
     fn max_offset(&self) -> i32 { (self.content - self.h as i32).max(0) }
     pub fn dirty(&self) -> bool { self.all || self.bottom || !self.damage.is_empty() || self.scroll.round() as i32 != self.drawn }
     pub fn redraw(&mut self) { self.all = true }
@@ -265,7 +280,7 @@ impl View {
                 if self.history[i].len() > 60 { self.history[i].pop_front(); }
                 self.history[i].push_back(self.data[d].value);
             }
-            if !self.resting && !minimised { self.kick(M::Slide); self.kick(M::Pulse) }
+            if !self.resting && !minimised && !self.on_specs { self.kick(M::Slide); self.kick(M::Pulse) }
         }
         // The gauges and the graph change every time.
         for (r, c) in &self.cards { if matches!(c, Card::Dial(_) | Card::Graph | Card::Fact(_)) { self.damage.push(r.whole()) } }
@@ -289,6 +304,8 @@ impl View {
     }
     pub fn measured(&self) -> bool { self.apps.is_some() }
 
+    pub fn set_specs(&mut self, list: Vec<Spec>) { if self.specs.as_ref() != Some(&list) { self.specs = Some(list); if self.on_specs { self.all = true } } }
+
     // ---- Pages ----
 
     fn go(&mut self, click: Click) -> Then {
@@ -305,13 +322,21 @@ impl View {
                 if kind.is_some() { return Then::ReadApps }
             }
             Click::Back => {
-                if self.detail.is_none() { return Then::Nothing }
+                if self.at_home() { return Then::Nothing }
                 self.detail = None;
+                self.on_specs = false;
                 self.app_kind = None;
                 self.apps = None;
                 apps::rest();
                 self.motions.retain(|m, _| !matches!(m, M::App(_) | M::Spot(_) | M::Ceiling(_)));
                 self.turn(self.home_offset);
+            }
+            Click::Specs => {
+                self.home_offset = self.offset;
+                self.on_specs = true;
+                self.turn(0);
+                // What was read before shows right away, and is replaced when something changed.
+                return Then::ReadSpecs
             }
             Click::Minutes(m) => { self.minutes = m; self.all = true }
             Click::More(g) => { if !self.open.remove(&g) { self.open.insert(g); } self.all = true }
@@ -487,7 +512,7 @@ impl View {
         if all { damage = vec![view] }
         damage.retain(|d| d.meets(&view));
         let logo = rect(20.0 * s, 14.0 * s, 32.0 * s, 32.0 * s).whole();
-        if self.detail.is_none() && damage.iter().any(|d| d.meets(&logo)) { damage.push(logo) }
+        if self.at_home() && damage.iter().any(|d| d.meets(&logo)) { damage.push(logo) }
         if damage.is_empty() { return }
         // Clipped to the page, in whole pixels, so parts drawn at different times line up.
         let clip: Vec<Rect> = damage.iter().filter_map(|d| {
@@ -502,12 +527,12 @@ impl View {
         self.cards.clear();
         let p = Paint { g: &g, damage: &damage, all };
         // A newly opened page slides in from the side while it fades in.
-        let side = (if self.detail.is_none() { -30.0 } else { 30.0 }) * s * turn;
+        let side = (if self.at_home() { -30.0 } else { 30.0 }) * s * turn;
         g.place(side, -(at as f32));
         let slide = self.glide(M::Slide, 0.0, 0.0, 0.12, 0.02, None);
-        match self.detail { None => self.home(&p, slide), Some(key) => self.page(&p, slide, key) }
+        match self.detail { None if self.on_specs => self.specs_page(&p), None => self.home(&p, slide), Some(key) => self.page(&p, slide, key) }
         g.place(0.0, 0.0);
-        if self.detail.is_none() && p.sees(logo) {
+        if self.at_home() && p.sees(logo) {
             g.flush();
             icon((20.0 * s + side) as i32, (14.0 * s) as i32 - at);
         }
@@ -592,8 +617,8 @@ impl View {
         let s = self.s;
         let w = p.g.width(text, Font::Normal) + 20.0 * s;
         let r = rect(right - w, y, w, 28.0 * s);
-        let id = if let Click::Minutes(m) = click { m } else { 0 };
-        let light = self.glide(M::Choice(id), if on { 1.0 } else if self.hot == Some(click) { 0.4 } else { 0.0 }, if on { 1.0 } else { 0.0 }, 0.08, 0.02, Some(r.whole()));
+        let id = match click { Click::Minutes(m) => m, Click::Specs => u32::MAX, _ => 0 };
+        let light = self.glide(M::Choice(id), if on { 1.0 } else if self.hot == Some(click) { if click == Click::Specs { 1.0 } else { 0.4 } } else if click == Click::Specs { 0.5 } else { 0.0 }, if on { 1.0 } else { 0.0 }, 0.08, 0.02, Some(r.whole()));
         p.g.round(blend(CARD, rgb(62, 74, 112), light), r, 14.0 * s);
         p.g.text(text, Font::Normal, blend(SOFT, INK, light), r, Align::Middle);
         self.links.push(Link { area: r, click });
@@ -618,7 +643,7 @@ impl View {
         let width = self.w - pad * 2.0;
         let live = !self.data.is_empty();
         g.text("PC Stats", Font::Title, INK, rect(pad + 40.0 * s, 8.0 * s, width - 40.0 * s, 44.0 * s), Align::Left);
-        let badge = self.badge(p, if live { "LIVE" } else { "LOOKING FOR YOUR HARDWARE" }, if live { TEAL } else { SOFT }, pad + width, 20.0 * s);
+        let badge = self.badge(p, if live { "LIVE" } else if width < 560.0 * s { "LOADING" } else { "LOOKING FOR YOUR HARDWARE" }, if live { TEAL } else { SOFT }, pad + width, 20.0 * s);
         let (dx, dy) = (pad + width - badge - 12.0 * s, 30.0 * s);
         let pulse = self.glide(M::Pulse, 0.0, 0.0, 0.14, 0.03, Some(rect(dx - 11.0 * s, dy - 11.0 * s, 22.0 * s, 22.0 * s).whole()));
         if live {
@@ -626,6 +651,8 @@ impl View {
             g.dot(alpha((90.0 * pulse) as i32, TEAL), dx, dy, (4.0 + 7.0 * (1.0 - pulse)) * s);
             g.dot(TEAL, dx, dy, 3.5 * s);
         }
+
+        self.choice(p, "PC specs", Click::Specs, false, if live { dx - 14.0 * s } else { dx }, 16.0 * s);
 
         let across = if width > 560.0 * s { 4 } else { 2 };
         let mut y = 62.0 * s;
@@ -717,6 +744,45 @@ impl View {
             if drawn { Self::veil(p, arrived, card) }
         }
         self.content = (bottoms[0].max(if columns == 2 { bottoms[1] } else { 0.0 }) + pad - gap) as i32;
+    }
+
+    /// Everything that is in this PC, one card for each kind of part.
+    fn specs_page(&mut self, p: &Paint) {
+        let (g, s) = (p.g, self.s);
+        let (pad, gap) = (20.0 * s, 14.0 * s);
+        let width = self.w - pad * 2.0;
+        let back = "\u{2039}  Back";
+        let w = self.choice(p, back, Click::Back, false, pad + g.width(back, Font::Normal) + 20.0 * s, 16.0 * s);
+        g.text("PC specs", Font::Title, INK, rect(pad + w + 12.0 * s, 8.0 * s, width - w - 12.0 * s, 44.0 * s), Align::Left);
+        let y = 62.0 * s;
+        let Some(list) = self.specs.take() else {
+            g.text("Looking at your PC...", Font::Normal, SOFT, rect(pad, y, width, 60.0 * s), Align::Middle);
+            self.content = (y + 60.0 * s) as i32;
+            return
+        };
+        let columns = if width > 620.0 * s { 2 } else { 1 };
+        let (cw, row) = ((width - gap * (columns - 1) as f32) / columns as f32, 28.0 * s);
+        let mut bottoms = [y; 2];
+        for (k, part) in list.iter().enumerate() {
+            let col = if columns == 2 && bottoms[1] < bottoms[0] { 1 } else { 0 };
+            let card = rect(pad + col as f32 * (cw + gap), bottoms[col], cw, 58.0 * s + part.rows.len() as f32 * row);
+            bottoms[col] += card.h + gap;
+            if !p.sees(card.whole()) { self.cards.push((card, Card::Spec(k))); continue }
+            self.tile(p, Card::Spec(k), card, 16.0 * s);
+            let (x, iw) = (card.x + 18.0 * s, cw - 36.0 * s);
+            let (name, tint) = part_tag(part.part);
+            let tag = self.badge(p, name, tint, x + iw, card.y + 16.0 * s);
+            g.text(&part.title, Font::Bold, INK, rect(x - 2.0 * s, card.y + 12.0 * s, iw - tag - 6.0 * s, 28.0 * s), Align::Left);
+            for (i, (name, value)) in part.rows.iter().enumerate() {
+                let ry = card.y + 48.0 * s + i as f32 * row;
+                // The value gets the room it needs, and a long name is cut short.
+                let room = if value.is_empty() { 0.0 } else { (g.width(value, Font::Normal) + 8.0 * s).min(iw * 0.7) };
+                g.text(name, Font::Normal, SOFT, rect(x - 2.0 * s, ry, iw - room, 22.0 * s), Align::Left);
+                if room > 0.0 { g.text(value, Font::Normal, INK, rect(x + iw - room, ry, room + 2.0 * s, 22.0 * s), Align::Right) }
+            }
+        }
+        self.specs = Some(list);
+        self.content = (bottoms[0].max(bottoms[1]) + pad - gap) as i32;
     }
 
     fn page(&mut self, p: &Paint, slide: f32, key: u32) {

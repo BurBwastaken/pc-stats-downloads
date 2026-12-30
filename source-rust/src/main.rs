@@ -8,6 +8,7 @@ mod apps;
 mod demo;
 mod gfx;
 mod net;
+mod specs;
 mod view;
 mod worker;
 
@@ -26,13 +27,14 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Compared with rust-version.txt on the download page.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const DOWNLOAD: &str = "PCStats-Rust.exe";
 
 const READINGS: u32 = WM_APP + 1;
 const APPS: u32 = WM_APP + 2;
 const NEWER: u32 = WM_APP + 3;
 const PILL: u32 = WM_APP + 4;
+const SPECS: u32 = WM_APP + 5;
 const FRAMES: usize = 1;
 const APP_TIMER: usize = 2;
 
@@ -216,6 +218,7 @@ impl App {
         match then {
             Then::Nothing => {}
             Then::ReadApps => { unsafe { SetTimer(self.window, APP_TIMER, 1000, None); } self.read_apps() }
+            Then::ReadSpecs => { let window = self.window as isize; in_background("specs", move || post(window, SPECS, 0, specs::read())) }
             Then::Pill(0) => self.install_driver(),
             Then::Pill(_) => self.do_update(),
         }
@@ -314,6 +317,7 @@ unsafe fn handle(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             if !app.view.set_apps(kind, list) { KillTimer(hwnd, APP_TIMER); } else if app.view.measured() { SetTimer(hwnd, APP_TIMER, 2000, None); }
             app.refresh();
         }
+        SPECS => { app.view.set_specs(*Box::from_raw(l as *mut Vec<specs::Spec>)); app.refresh() }
         NEWER => { app.view.pill(1, true, "A new version is ready. Click here to update and restart."); app.view.reveal(1, true); app.refresh() }
         PILL => { let (on, text) = *Box::from_raw(l as *mut (bool, &str)); app.view.pill(w, on, text); app.refresh() }
         WM_DEVICECHANGE => if matches!(w, 7 | 0x8000 | 0x8004) { worker::plugged() },

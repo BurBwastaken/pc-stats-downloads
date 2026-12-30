@@ -32,6 +32,30 @@ pub fn present() -> Vec<u32> { (0..64).filter(|n| File::open(&drive(*n), 0).is_s
 
 pub fn open(number: u32) -> Option<Box<dyn Device>> { Drive::new(number).map(|d| Box::new(d) as Box<dyn Device>) }
 
+/// What a drive is: its name, its size in bytes and its type.
+pub fn describe(number: u32) -> Option<(String, u64, &'static str)> {
+    let f = File::open(&drive(number), 0)?;
+    let mut geometry = [0u8; 256];
+    if !f.ask(458912, &[], &mut geometry) { return None }
+    let mut d = vec![0u8; 1024];
+    if !f.ask(2954240, &[0; 12], &mut d) { return None }
+    let text = |at: usize| { let i = n4(&d, at) as usize; if i == 0 || i >= 1023 { String::new() } else { from_ascii(&d[i..]).trim().to_string() } };
+    let (maker, model, bus) = (text(12), text(16), n4(&d, 28));
+    let mut penalty = [0u8; 12];
+    let spins = if f.ask(2954240, &[7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut penalty) { Some(penalty[8] != 0) } else { None };
+    let kind = match (bus, spins) {
+        (17, _) => "NVMe SSD",
+        (7, _) => "USB drive",
+        (12 | 13, _) => "memory card",
+        (3 | 11, Some(false)) => "SATA SSD",
+        (_, Some(false)) => "SSD",
+        (_, Some(true)) => "hard drive",
+        _ => "drive",
+    };
+    let name = if bus == 7 && !maker.is_empty() && !has(&model, &maker) { format!("{maker} {model}") } else { model };
+    Some((if name.is_empty() { format!("Drive {number}") } else { name }, n8(&geometry, 24), kind))
+}
+
 /// Every formatted volume: its disk, where it starts there, and its path.
 fn volumes() -> Vec<(u32, u64, String)> {
     let mut found = Vec::new();

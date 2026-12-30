@@ -24,3 +24,17 @@ impl Device for Fake {
         for i in 0..self.base.len() { let b = self.base[i]; self.hw.put(i, (b + b * 0.12 * (self.step * 0.5 + i as f32 * 1.7).sin()).max(0.0)) }
     }
 }
+
+pub fn specs() -> Vec<crate::specs::Spec> {
+    use crate::specs::{Part::*, Spec};
+    let s = |part, title: &str, rows: &[(&str, &str)]| Spec { part, title: title.into(), rows: rows.iter().map(|r| (r.0.into(), r.1.into())).collect() };
+    vec![s(Cpu, "AMD Ryzen 7 7800X3D", &[("Cores", "8"), ("Threads", "16"), ("Base speed", "4.2 GHz"), ("L2 cache", "8 MB"), ("L3 cache", "96 MB"), ("Socket", "AM5")]),
+        s(Gpu, "NVIDIA GeForce RTX 4070", &[("Memory", "12 GB"), ("Driver", "560.94"), ("Driver date", "14 Aug 2024")]),
+        s(Memory, "32 GB DDR5 memory", &[("Speed", "6000 MT/s"), ("Slots used", "2 of 4"), ("G Skill Intl F5-6000J3038F16G", "16 GB"), ("G Skill Intl F5-6000J3038F16G", "16 GB")]),
+        s(Board, "ASUS ROG STRIX B650E-F GAMING WIFI", &[("BIOS version", "2413"), ("BIOS date", "14 May 2024"), ("Secure Boot", "On")]),
+        s(Drives, "2 drives, 6 TB in total", &[("Samsung SSD 990 PRO 2TB", "2 TB NVMe SSD"), ("WDC WD40EZAZ-00SF3B0", "4 TB hard drive")]),
+        s(Screens, "2 displays", &[("DELL S2721DGF 27\"", "2560 x 1440, 165 Hz"), ("LG ULTRAGEAR 24\"", "1920 x 1080, 144 Hz")]),
+        s(Windows, "Windows 11 Pro", &[("Version", "24H2"), ("Build", "26100.2605"), ("Type", "64-bit")]),
+        s(Network, "Network", &[("Intel Ethernet Controller I226-V", ""), ("MediaTek Wi-Fi 6E MT7922 (RZ616) 160MHz Wireless LAN Card", "")]),
+        s(Sound, "Sound", &[("NVIDIA High Definition Audio", ""), ("Realtek Audio", "")])]
+}
