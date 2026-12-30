@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Compared with rust-version.txt on the download page.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const DOWNLOAD: &str = "PCStats-Rust.exe";
 
 const READINGS: u32 = WM_APP + 1;
@@ -127,11 +127,13 @@ fn run() {
         let target = hwnd as isize;
         app.worker = Some(worker::start(move |u| post(target, READINGS, 0, u)));
         check(target, false);
+        in_background("tidy up", tidy_up);
 
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
         // Lets a reading that is under way finish, so no sensor is left half asked.
         if let Some(w) = app.worker.take() { worker::stop(w) }
+        if let Some(exe) = NEXT.get() { if let Err(e) = std::process::Command::new(exe).spawn() { log("update", &e.to_string()) } }
     }
     std::process::exit(0)
 }
@@ -270,19 +272,37 @@ impl App {
     }
 }
 
-/// Downloads the new version beside this one, then leaves a small script that swaps them once this app has closed.
+/// Set once the new version is in place, so it is opened when this one has closed.
+static NEXT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn beside(exe: &std::path::Path, end: &str) -> std::path::PathBuf { let mut p = exe.as_os_str().to_owned(); p.push(end); p.into() }
+
+/// Downloads the new version and swaps it with this one. Windows lets a running app be renamed, so no other program is needed.
 fn update() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     let data = net::get(DOWNLOAD)?;
     if data.len() < 300_000 || !data.starts_with(b"MZ") { return Err("The download looks incomplete.".into()) }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
-    let fresh = format!("{exe}.new");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (fresh, old) = (beside(&exe, ".new"), beside(&exe, ".old"));
     std::fs::write(&fresh, data).map_err(|e| e.to_string())?;
-    let script = std::env::temp_dir().join("pcstats-update.cmd");
-    std::fs::write(&script, format!("@echo off\r\nchcp 65001 >nul\r\nset tries=0\r\n:retry\r\nset /a tries+=1\r\nif %tries% gtr 30 goto open\r\nmove /y \"{fresh}\" \"{exe}\" >nul 2>&1\r\n\
-        if errorlevel 1 (ping 127.0.0.1 -n 2 >nul & goto retry)\r\n:open\r\nstart \"\" \"{exe}\"\r\ndel \"%~f0\"\r\n")).map_err(|e| e.to_string())?;
-    std::process::Command::new("cmd.exe").raw_arg(format!("/c \"{}\"", script.display())).creation_flags(0x0800_0000).spawn().map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&exe, &old).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&fresh, &exe) {
+        // Puts this version back, so there is always an app to open.
+        let _ = std::fs::rename(&old, &exe);
+        return Err(e.to_string())
+    }
+    let _ = NEXT.set(exe);
     Ok(())
+}
+
+/// Removes what an update left behind. The old version may need a moment to close first.
+fn tidy_up() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let old = beside(&exe, ".old");
+    for _ in 0..20 {
+        if !old.exists() || std::fs::remove_file(&old).is_ok() { return }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 unsafe extern "system" fn window(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
